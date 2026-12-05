@@ -10,7 +10,6 @@
 //! gotcha 2), so it spins on the device state instead. Both are bounded by a `tsc` deadline.
 
 use x86_64::instructions::interrupts;
-use x86_64::structures::paging::{FrameAllocator, Size4KiB};
 use x86_64::{PhysAddr, VirtAddr};
 
 use crate::cpu::tsc;
@@ -23,36 +22,13 @@ pub struct DmaBuffer {
 }
 
 impl DmaBuffer {
-    /// `pages` physically contiguous frames, or `None`. With `below_4g`, the whole buffer must
-    /// sit below 4 GiB (for 32-bit DMA addresses, like IDE's PRD entries). Frames from a
-    /// discontiguous start are abandoned, as `drivers::rtl8139`'s ring allocation does: this runs a
-    /// few times at boot, never at run time.
-    pub fn alloc(
-        frame_allocator: &mut impl FrameAllocator<Size4KiB>,
-        phys_mem_offset: VirtAddr,
-        pages: usize,
-        below_4g: bool,
-    ) -> Option<DmaBuffer> {
-        let mut start = frame_allocator.allocate_frame()?.start_address();
-        let mut have = 1;
-        let mut attempts = 0;
-        while have < pages {
-            let frame = frame_allocator.allocate_frame()?.start_address();
-            if frame == start + have as u64 * 4096 {
-                have += 1;
-                continue;
-            }
-            attempts += 1;
-            if attempts > 8 {
-                return None;
-            }
-            start = frame;
-            have = 1;
-        }
+    /// `pages` physically contiguous frames, zeroed, or `None`. With `below_4g`, the whole buffer
+    /// sits below 4 GiB (for 32-bit DMA addresses, like IDE's PRD entries). From
+    /// `memory::allocate_contiguous`, which finds a free run rather than hoping consecutive single
+    /// frames line up, and never leaves frames behind when it can't.
+    pub fn alloc(phys_mem_offset: VirtAddr, pages: usize, below_4g: bool) -> Option<DmaBuffer> {
+        let start = crate::memory::allocate_contiguous(pages, below_4g)?;
         let len = pages * 4096;
-        if below_4g && start.as_u64() + len as u64 > 1 << 32 {
-            return None;
-        }
         let virt = phys_mem_offset + start.as_u64();
         // SAFETY: freshly allocated frames, reached through the HHDM, owned by nobody else.
         unsafe { core::ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, len) };

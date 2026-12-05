@@ -65,7 +65,7 @@ fn sector_checks(mode: &str) {
 }
 
 fn main(boot_info: &'static BootInfo) -> ! {
-    let (_, mut frame_allocator) = oxidebsd::init(boot_info);
+    let _ = oxidebsd::init(boot_info);
     let physical_memory_offset = x86_64::VirtAddr::new(boot_info.physical_memory_offset);
 
     ata::init();
@@ -80,7 +80,7 @@ fn main(boot_info: &'static BootInfo) -> ! {
     marker[..16].copy_from_slice(b"written with PIO");
     round_trip(300, &marker);
 
-    ata::init_dma(&mut frame_allocator, physical_memory_offset);
+    ata::init_dma(physical_memory_offset);
     sector_checks("DMA");
     let (transfers, _) = ata::dma_stats();
     assert!(transfers > 0, "the data disk's transfers should have gone by DMA");

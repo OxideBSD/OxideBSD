@@ -806,10 +806,7 @@ fn secondary_irq_handler() {
 /// Sets up bus-master DMA on each channel with a disk, if the IDE controller is a PCI bus master
 /// and DMA buffers below 4 GiB can be had. Call after `init`. Logged either way; a channel without
 /// it keeps using PIO.
-pub fn init_dma(
-    frame_allocator: &mut impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB>,
-    phys_mem_offset: x86_64::VirtAddr,
-) {
+pub fn init_dma(phys_mem_offset: x86_64::VirtAddr) {
     use crate::drivers::dma::DmaBuffer;
     let used = |channel| present(channel, Drive::Master) || present(channel, Drive::Slave);
     if !used(Channel::Primary) && !used(Channel::Secondary) {
@@ -830,8 +827,8 @@ pub fn init_dma(
             continue;
         }
         let p = ports(channel);
-        let prdt = DmaBuffer::alloc(frame_allocator, phys_mem_offset, 1, true);
-        let buffer = DmaBuffer::alloc(frame_allocator, phys_mem_offset, MAX_BLOCKS_PER_COMMAND as usize, true);
+        let prdt = DmaBuffer::alloc(phys_mem_offset, 1, true);
+        let buffer = DmaBuffer::alloc(phys_mem_offset, MAX_BLOCKS_PER_COMMAND as usize, true);
         let (Some(prdt), Some(buffer)) = (prdt, buffer) else {
             serial_println!("[boot] ata: no DMA buffer below 4 GiB -- {:?} channel uses PIO", channel);
             continue;

@@ -215,7 +215,7 @@ pub fn init(
         found.push(register(name, Backend::Virtio(unit), Kind::Disk, sectors, 512, model, VIRTIO_MAJOR, unit as u32));
     }
     super::ata::init();
-    super::ata::init_dma(frame_allocator, phys_mem_offset);
+    super::ata::init_dma(phys_mem_offset);
     let mut unit = 0;
     for (channel, drive) in super::ata::POSITIONS {
         let name = alloc::format!("ide{unit}");

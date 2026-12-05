@@ -992,13 +992,13 @@ fn start(
     let cap = r(HBA_CAP);
     let s64 = cap & CAP_S64A != 0;
     let implemented = r(HBA_PI);
-    let Some(buffer) = DmaBuffer::alloc(frame_allocator, phys_mem_offset, BUFFER_PAGES, !s64) else {
+    let Some(buffer) = DmaBuffer::alloc(phys_mem_offset, BUFFER_PAGES, !s64) else {
         return fail("no DMA buffer");
     };
     let mut pages = [const { None }; MAX_PORTS];
     for (port, page) in pages.iter_mut().enumerate() {
         if implemented & 1 << port != 0 {
-            *page = DmaBuffer::alloc(frame_allocator, phys_mem_offset, 1, !s64);
+            *page = DmaBuffer::alloc(phys_mem_offset, 1, !s64);
             if page.is_none() {
                 return fail("no DMA memory for its ports");
             }

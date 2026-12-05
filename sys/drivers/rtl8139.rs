@@ -114,28 +114,15 @@ pub struct Rtl8139 {
     next_tx_slot: usize,
 }
 
-/// Allocates `count` frames and returns their base physical address, if they turned out to be
-/// physically contiguous. `BootInfoFrameAllocator` is a bump allocator with no contiguity
-/// guarantee across separate calls (see its own doc comment in `sys/memory.rs`) -- in practice,
-/// under QEMU's single large usable region, a short run like this is contiguous, but this checks
-/// rather than assumes.
-fn allocate_contiguous_frames(
-    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
-    count: usize,
-) -> Option<PhysAddr> {
-    let first = frame_allocator.allocate_frame()?;
-    let mut expected = first.start_address().as_u64() + 4096;
-    for _ in 1..count {
-        let frame = frame_allocator.allocate_frame()?;
-        if frame.start_address().as_u64() != expected {
-            serial_println!(
-                "[net] rtl8139: RX ring allocation wasn't physically contiguous -- giving up"
-            );
-            return None;
-        }
-        expected += 4096;
+/// `count` physically contiguous frames below 4 GiB (the rtl8139's DMA addresses are 32-bit), or
+/// `None` (logged): `memory::allocate_contiguous`, which finds a free run and leaves nothing
+/// behind when there isn't one.
+fn allocate_contiguous_frames(count: usize) -> Option<PhysAddr> {
+    let base = crate::memory::allocate_contiguous(count, true);
+    if base.is_none() {
+        serial_println!("[net] rtl8139: no {} contiguous frames below 4 GiB for the RX ring -- giving up", count);
     }
-    Some(first.start_address())
+    base
 }
 
 /// Probes for an rtl8139 via PCI and, if found, brings it up: bus mastering, soft reset, RX ring
@@ -200,7 +187,7 @@ fn probe_and_init(
         mac[5]
     );
 
-    let rx_ring_phys = allocate_contiguous_frames(frame_allocator, RX_RING_FRAMES)?;
+    let rx_ring_phys = allocate_contiguous_frames(RX_RING_FRAMES)?;
     let rx_ring_virt = phys_mem_offset + rx_ring_phys.as_u64();
 
     let mut tx_slots = [(VirtAddr::zero(), PhysAddr::zero()); NUM_TX_SLOTS];

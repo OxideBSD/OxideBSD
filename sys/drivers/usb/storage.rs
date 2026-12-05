@@ -440,7 +440,7 @@ pub(crate) fn finish(
         return None;
     }
 
-    let buffer = DmaBuffer::alloc(frame_allocator, phys_mem_offset, 1 + DATA_PAGES, false)?;
+    let buffer = DmaBuffer::alloc(phys_mem_offset, 1 + DATA_PAGES, false)?;
     Some(StorageDevice {
         slot_id: dev.slot_id,
         in_dci,

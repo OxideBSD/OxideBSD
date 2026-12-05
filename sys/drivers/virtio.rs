@@ -181,7 +181,6 @@ impl VirtioPci {
         &self,
         index: u16,
         max_size: u16,
-        frame_allocator: &mut impl FrameAllocator<Size4KiB>,
         phys_mem_offset: VirtAddr,
     ) -> Option<Virtqueue> {
         write16(self.common + QUEUE_SELECT, index);
@@ -195,7 +194,7 @@ impl VirtioPci {
             size *= 2;
         }
         write16(self.common + QUEUE_SIZE, size);
-        let mem = DmaBuffer::alloc(frame_allocator, phys_mem_offset, 1, false)?;
+        let mem = DmaBuffer::alloc(phys_mem_offset, 1, false)?;
         let base = mem.phys.as_u64();
         write64(self.common + QUEUE_DESC, base + Virtqueue::DESC);
         write64(self.common + QUEUE_DRIVER, base + Virtqueue::AVAIL);

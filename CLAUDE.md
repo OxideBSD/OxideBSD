@@ -376,8 +376,9 @@ log `unrecognized syscall number N` and return `ENOSYS`.
   UEFI is exempt only if OVMF itself needs more. `ram_floor_boot` boots at 64 MB and fails on any
   `[fault]` or failed rc service, not just panics. Under UEFI that takes our Limine fork's
   `LIMINE_FIRMWARE_RESERVE_MIB` (set in `build.rs`) and `memory::reclaim_bootloader_memory`, run
-  after the drivers take their DMA buffers (reclaimed frames are scattered) and before the file
-  systems load; boot responses read after boot are cached first (`boot::snapshot`). `install_disk`
+  first, before any driver (it makes free runs); boot responses read after boot are cached first
+  (`boot::snapshot`). **Contiguous memory (DMA) only from `memory::allocate_contiguous`**
+  (`DmaBuffer::alloc`), never by hoping consecutive `allocate_frame` calls line up. `install_disk`
   boots an installed disk at 64 MB on both firmwares. **Never add a Limine `ExecutableFileRequest`**:
   the fork frees the kernel's file only without one, and the install medium's mfsroot needs that
   room at 64 MB under UEFI with a partitioned disk (`install_beside`). The fork also reads the kernel
@@ -410,7 +411,7 @@ log `unrecognized syscall number N` and return `ENOSYS`.
   transfer under the giant lock sleeps holding the driver's spin lock, and anything spinning on it
   then never lets the sleeper run. AHCI hot plug retires a drive (`drivers::disk::retire`: gone
   first, then forced unmounts); `debug.disk.unplug=<name>` does it in software.
-- rtl8139 DMA is 32-bit: `rtl8139::init` must run before big allocations.
+- rtl8139 DMA is 32-bit: its RX ring is `allocate_contiguous(.., below_4g)`.
 
 ## Porting (musl, BusyBox, std, C/C++)
 

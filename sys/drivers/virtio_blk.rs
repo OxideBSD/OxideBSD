@@ -131,11 +131,11 @@ fn start(
     let Some(features) = dev.negotiate(F_VERSION_1 | F_FLUSH) else {
         return fail("feature negotiation failed");
     };
-    let Some(queue) = dev.setup_queue(0, 16, frame_allocator, phys_mem_offset) else {
+    let Some(queue) = dev.setup_queue(0, 16, phys_mem_offset) else {
         return fail("no request queue");
     };
-    let request = DmaBuffer::alloc(frame_allocator, phys_mem_offset, 1, false);
-    let buffer = DmaBuffer::alloc(frame_allocator, phys_mem_offset, BUFFER_BLOCKS, false);
+    let request = DmaBuffer::alloc(phys_mem_offset, 1, false);
+    let buffer = DmaBuffer::alloc(phys_mem_offset, BUFFER_BLOCKS, false);
     let (Some(request), Some(buffer)) = (request, buffer) else {
         return fail("no DMA buffer");
     };

@@ -58,6 +58,18 @@ pub fn run_real_system(boot_info: &'static BootInfo) -> ! {
     let (mut mapper, mut frame_allocator) = crate::init(boot_info);
     let physical_memory_offset = VirtAddr::new(boot_info.physical_memory_offset);
 
+    // The loader's memory (UEFI boot services, Limine's own data): 40 MB or more of a 64 MB UEFI
+    // machine, against ~5 MB usable at entry. Taken back first, before any driver: their DMA
+    // buffers need contiguous runs (`memory::allocate_contiguous`), and on a 64 MB machine those
+    // don't all fit in what's usable at entry (a firmware update alone took the install CD's
+    // controller its buffer). The reclaimed memory becomes free runs, not scattered frames. How
+    // much the loader holds varies (Limine started from a disk's ESP keeps 3 MB more than from the
+    // install medium), and none of it may decide whether a 64 MB machine boots. Every boot
+    // response the kernel keeps is copied first; Limine's page tables, which the kernel runs on,
+    // and this stack stay.
+    crate::boot::snapshot();
+    crate::memory::reclaim_bootloader_memory();
+
     // Phase 1 of networking (see this repo's networking plan): probes for and brings up a real
     // NIC, if one is present, before any module loads. Not fatal either way -- logged, boot
     // continues regardless of whether a supported device was found. No protocol stack, no
@@ -162,17 +174,7 @@ pub fn run_real_system(boot_info: &'static BootInfo) -> ! {
     // their own pid 1, keep it read-write.
     crate::drivers::disk::set_root_readonly_at_boot();
 
-    // The loader's memory (UEFI boot services, Limine's own data): 40 MB or more of a 64 MB UEFI
-    // machine, taken back before the file systems load and the root's mount fills the buffer
-    // cache: how much the loader holds varies (Limine started from a disk's ESP keeps 3 MB more
-    // than from the install medium), and none of it may decide whether a 64 MB machine boots. Not
-    // before the drivers above: the reclaimed frames are scattered, and their DMA buffers must
-    // be contiguous (and below 4 GiB) from the allocator's untouched regions. Every boot response
-    // the kernel keeps is copied first; Limine's page tables, which the kernel runs on, and this
-    // stack stay.
-    crate::boot::snapshot();
-    crate::memory::reclaim_bootloader_memory();
-    // UEFI's runtime services (EFIRT.md), with the memory map just copied.
+    // UEFI's runtime services (EFIRT.md), with the memory map `boot::snapshot` copied.
     crate::efirt::init_and_log();
 
     load_file_systems();

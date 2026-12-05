@@ -122,6 +122,12 @@ pub struct BootInfoFrameAllocator {
     /// resurrecting the exact `Box`/heap-during-construction trap that design's own doc comment
     /// warns about.
     free_list: Option<PhysFrame>,
+    /// Free runs of frames, `[start, end)` frame numbers, sorted and disjoint: the boot loader's
+    /// memory and what the walk above hadn't reached, both as `reclaim_bootloader_memory` hands
+    /// them over (on the heap, so empty until then). Single frames come off the highest run's top,
+    /// contiguous buffers (`allocate_contiguous`) off the lowest run that fits, so DMA keeps the
+    /// low memory 32-bit devices need.
+    ranges: alloc::vec::Vec<(u64, u64)>,
 }
 
 impl BootInfoFrameAllocator {
@@ -173,6 +179,7 @@ impl BootInfoFrameAllocator {
             region_index: 0,
             frame_number: 0,
             free_list: None,
+            ranges: alloc::vec::Vec::new(),
         }
     }
 }
@@ -212,7 +219,17 @@ impl BootInfoFrameAllocator {
             return Some(frame);
         }
         loop {
-            let region = self.memory_map.get(self.region_index).copied()?;
+            let Some(region) = self.memory_map.get(self.region_index).copied() else {
+                // The walk is done: the top of the highest free run (no heap use: only shrinks).
+                let last = self.ranges.last_mut()?;
+                last.1 -= 1;
+                let frame_number = last.1;
+                if last.0 == last.1 {
+                    self.ranges.pop();
+                }
+                FRAMES_IN_USE.fetch_add(1, Ordering::Relaxed);
+                return Some(PhysFrame::containing_address(PhysAddr::new(frame_number * 4096)));
+            };
             if region.type_ != MEMMAP_USABLE {
                 self.region_index += 1;
                 continue;
@@ -275,8 +292,8 @@ impl FrameDeallocator<Size4KiB> for BootInfoFrameAllocator {
 }
 
 impl BootInfoFrameAllocator {
-    /// Gives the allocator a frame that was never its own (`reclaim_bootloader_memory`): onto the
-    /// free list, without counting it as given back.
+    /// Puts a frame nobody was handed onto the free list, without counting it as given back (the
+    /// walk's stretches `allocate_contiguous` passes over).
     ///
     /// # Safety
     /// Nothing may use `frame`.
@@ -287,6 +304,60 @@ impl BootInfoFrameAllocator {
         unsafe { next_ptr.write(prev_head) };
         self.free_list = Some(frame);
     }
+
+    /// `pages` physically contiguous frames, all below `limit` (a physical address), or `None`.
+    /// Never takes frames it then gives up on: the lowest free run that fits, or, before
+    /// `reclaim_bootloader_memory` has made the runs, the walk's next stretch long enough (what
+    /// it passes over goes to the free list). No heap use.
+    fn allocate_contiguous(&mut self, pages: u64, limit: u64) -> Option<PhysAddr> {
+        let limit_frame = limit / 4096;
+        if pages == 0 {
+            return None;
+        }
+        // The lowest run with room below the limit (sorted, so the first that fits).
+        if let Some(i) = self.ranges.iter().position(|&(start, end)| end - start >= pages && start + pages <= limit_frame) {
+            let start = self.ranges[i].0;
+            self.ranges[i].0 += pages;
+            if self.ranges[i].0 == self.ranges[i].1 {
+                self.ranges.remove(i);
+            }
+            FRAMES_IN_USE.fetch_add(pages, Ordering::Relaxed);
+            return Some(PhysAddr::new(start * 4096));
+        }
+        // The walk, still going before the reclaim.
+        while let Some(region) = self.memory_map.get(self.region_index).copied() {
+            if region.type_ != MEMMAP_USABLE {
+                self.region_index += 1;
+                continue;
+            }
+            let first = self.frame_number.max(region.base / 4096);
+            let end = (region.base + region.length) / 4096;
+            if first >= limit_frame {
+                return None; // ascending: every later region is above the limit too
+            }
+            if first + pages <= end && first + pages <= limit_frame {
+                self.frame_number = first + pages;
+                FRAMES_IN_USE.fetch_add(pages, Ordering::Relaxed);
+                return Some(PhysAddr::new(first * 4096));
+            }
+            // Too short: its frames stay the allocator's, on the free list.
+            for n in first..end {
+                // SAFETY: never handed out (the walk hadn't reached it), so nothing uses it.
+                unsafe { self.add_frame(PhysFrame::containing_address(PhysAddr::new(n * 4096))) };
+            }
+            self.frame_number = end;
+            self.region_index += 1;
+        }
+        None
+    }
+}
+
+/// `pages` physically contiguous frames (below 4 GiB with `below_4g`), from the global frame
+/// allocator, or `None`: for DMA buffers (`drivers::dma`), which a device reaches by physical
+/// address. Never leaves behind frames it tried and gave up on.
+pub fn allocate_contiguous(pages: usize, below_4g: bool) -> Option<PhysAddr> {
+    let limit = if below_4g { 1 << 32 } else { u64::MAX };
+    with_frame_allocator(|fa| fa.allocate_contiguous(pages as u64, limit))
 }
 
 /// Takes back the memory the boot loader leaves the kernel once it's done
@@ -347,18 +418,44 @@ pub fn reclaim_bootloader_memory() {
             .map(|e| (e.base, e.length))
             .collect();
         fa.memory_map = Vec::leak(entries.iter().collect());
+        // Free runs, not single frames: DMA buffers need contiguous memory, and the drivers take
+        // theirs after this (`allocate_contiguous`).
+        let mut runs: Vec<(u64, u64)> = Vec::new();
         let mut reclaimed = 0u64;
         for (base, length) in reclaim {
             let first = base.div_ceil(4096);
             let end = (base + length) / 4096;
-            for n in first..end {
-                if keep.contains(&(n * 4096)) {
-                    continue;
+            let mut run_start = first;
+            for n in first..=end {
+                // A kept frame (a page table the kernel runs on, its stack) ends a run. Nothing
+                // else in it is used: every boot response the kernel reads was copied.
+                if n == end || keep.contains(&(n * 4096)) {
+                    if n > run_start {
+                        runs.push((run_start, n));
+                        reclaimed += (n - run_start) * 4096;
+                    }
+                    run_start = n + 1;
                 }
-                // SAFETY: bootloader memory the kernel no longer uses: not a page table it runs
-                // on, not its stack, and every boot response it reads was copied.
-                unsafe { fa.add_frame(PhysFrame::containing_address(x86_64::PhysAddr::new(n * 4096))) };
-                reclaimed += 4096;
+            }
+        }
+        // What the walk hadn't reached joins them, and the walk ends.
+        for region in &fa.memory_map[fa.region_index.min(fa.memory_map.len())..] {
+            if region.type_ != MEMMAP_USABLE {
+                continue;
+            }
+            let first = fa.frame_number.max(region.base / 4096);
+            let end = (region.base + region.length) / 4096;
+            if first < end {
+                runs.push((first, end));
+            }
+        }
+        fa.region_index = fa.memory_map.len();
+        runs.extend(fa.ranges.drain(..));
+        runs.sort_unstable();
+        for (start, end) in runs {
+            match fa.ranges.last_mut() {
+                Some(last) if last.1 == start => last.1 = end,
+                _ => fa.ranges.push((start, end)),
             }
         }
         USABLE_RAM_BYTES.fetch_add(reclaimed, Ordering::Relaxed);
