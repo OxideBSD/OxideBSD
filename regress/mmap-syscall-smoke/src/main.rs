@@ -332,9 +332,9 @@ fn part2_child() -> ! {
     let _ = unsafe { syscall(SYS_FTRUNCATE, fd, 2048, 0) };
 
     let act = RawSigAction {
-        handler: part2_handler as u64,
+        handler: part2_handler as *const () as u64,
         flags: 0,
-        restorer: sigreturn_trampoline as u64,
+        restorer: sigreturn_trampoline as *const () as u64,
         mask: 0,
     };
     let _ = unsafe { syscall4(SYS_SIGACTION, SIGBUS, &act as *const RawSigAction as u64, 0, 8) };

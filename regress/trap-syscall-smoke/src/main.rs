@@ -357,7 +357,7 @@ fn sigaction(signal: u64, handler: u64) {
     let act = RawSigAction {
         handler,
         flags: SA_SIGINFO,
-        restorer: sigreturn_trampoline as u64,
+        restorer: sigreturn_trampoline as *const () as u64,
         mask: 0,
     };
     if syscall4(SYS_SIGACTION, signal, &act as *const RawSigAction as u64, 0, 8).is_err() {
@@ -394,7 +394,7 @@ extern "C" fn resume_non_canonical(_signal: i64, _info: u64, uc: *mut UcontextHe
 }
 
 fn sigreturn_to_non_canonical() {
-    sigaction(SIGUSR1, resume_non_canonical as u64);
+    sigaction(SIGUSR1, resume_non_canonical as *const () as u64);
     raise_usr1();
 }
 
@@ -514,7 +514,7 @@ extern "C" fn main() -> ! {
     write_bytes(b"trap-syscall-smoke: part 3 OK (registers survive interrupts)\n");
 
     // Part 4: sigreturn's RFLAGS and RIP are vetted.
-    sigaction(SIGUSR1, ask_for_privilege as u64);
+    sigaction(SIGUSR1, ask_for_privilege as *const () as u64);
     raise_usr1();
     let flags = rflags();
     if !ASK_FOR_PRIVILEGE_RAN.load(Ordering::SeqCst) {

@@ -169,9 +169,9 @@ extern "C" fn never_runs(_sig: i32) {}
 fn signal_on_unmapped_stack() -> ! {
     let ss = RawSigaltstack { sp: 0x4444_4444_0000, flags: 0, pad: 0, size: 64 * 1024 };
     let act = RawSigAction {
-        handler: never_runs as u64,
+        handler: never_runs as *const () as u64,
         flags: SA_ONSTACK,
-        restorer: never_runs as u64,
+        restorer: never_runs as *const () as u64,
         mask: 0,
     };
     let _ = syscall(SYS_SIGALTSTACK, &ss as *const RawSigaltstack as u64, 0, 0);

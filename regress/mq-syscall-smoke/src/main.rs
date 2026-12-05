@@ -259,9 +259,9 @@ extern "C" fn sigusr1_handler(_signum: i64) {
 
 fn install_sigusr1_handler() -> bool {
     let act = RawSigAction {
-        handler: sigusr1_handler as u64,
+        handler: sigusr1_handler as *const () as u64,
         flags: 0,
-        restorer: sigreturn_trampoline as u64,
+        restorer: sigreturn_trampoline as *const () as u64,
         mask: 0,
     };
     unsafe {

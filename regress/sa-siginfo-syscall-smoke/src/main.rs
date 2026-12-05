@@ -212,9 +212,9 @@ pub extern "C" fn _start() -> ! {
     };
 
     let act = RawSigAction {
-        handler: signal_handler as u64,
+        handler: signal_handler as *const () as u64,
         flags: SA_SIGINFO,
-        restorer: sigreturn_trampoline as u64,
+        restorer: sigreturn_trampoline as *const () as u64,
         mask: 0,
     };
     if unsafe {

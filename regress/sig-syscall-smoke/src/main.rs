@@ -309,9 +309,9 @@ pub extern "C" fn _start() -> ! {
     // incidental setup -- an unblocked and/or handler-less signal races (or short-circuits) the
     // normal delivery path before sigtimedwait ever gets a chance to consume it.
     let act = RawSigAction {
-        handler: signal_handler as u64,
+        handler: signal_handler as *const () as u64,
         flags: 0,
-        restorer: sigreturn_trampoline as u64,
+        restorer: sigreturn_trampoline as *const () as u64,
         mask: 0,
     };
     check!(

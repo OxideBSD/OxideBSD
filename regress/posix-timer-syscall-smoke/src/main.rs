@@ -212,7 +212,7 @@ fn install_handler(sig: u64, handler: extern "C" fn(i64)) -> bool {
     let act = RawSigAction {
         handler: handler as u64,
         flags: 0,
-        restorer: sigreturn_trampoline as u64,
+        restorer: sigreturn_trampoline as *const () as u64,
         mask: 0,
     };
     unsafe {

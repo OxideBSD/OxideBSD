@@ -215,7 +215,7 @@ fn sigaction(sig: u64, handler: u64, flags: u64) -> Result<u64, u64> {
     let act = RawSigAction {
         handler,
         flags,
-        restorer: sigreturn_trampoline as u64,
+        restorer: sigreturn_trampoline as *const () as u64,
         mask: 0,
     };
     unsafe { syscall4(SYS_SIGACTION, sig, &act as *const RawSigAction as u64, 0, 8) }
@@ -266,7 +266,7 @@ pub extern "C" fn _start() -> ! {
     // --- Part 1: sigqueue/4-1.c's own scenario -- SIGRTMIN queued 5 times while blocked, all 5
     // handler invocations only happen once unblocked. ---
     check!(
-        sigaction(SIGRTMIN, rt_handler as u64, SA_SIGINFO).is_ok(),
+        sigaction(SIGRTMIN, rt_handler as *const () as u64, SA_SIGINFO).is_ok(),
         "sigaction(SIGRTMIN) failed"
     );
     check!(
@@ -336,8 +336,8 @@ pub extern "C" fn _start() -> ! {
     // delivered lowest-number-first once both are unblocked together. ---
     let sig_lo = SIGRTMIN + 2;
     let sig_hi = SIGRTMIN + 3;
-    check!(sigaction(sig_lo, rt_handler as u64, SA_SIGINFO).is_ok(), "sigaction(sig_lo) failed");
-    check!(sigaction(sig_hi, rt_handler as u64, SA_SIGINFO).is_ok(), "sigaction(sig_hi) failed");
+    check!(sigaction(sig_lo, rt_handler as *const () as u64, SA_SIGINFO).is_ok(), "sigaction(sig_lo) failed");
+    check!(sigaction(sig_hi, rt_handler as *const () as u64, SA_SIGINFO).is_ok(), "sigaction(sig_hi) failed");
     check!(
         sigprocmask(SIG_BLOCK, (1 << (sig_lo - 1)) | (1 << (sig_hi - 1))).is_ok(),
         "sigprocmask(SIG_BLOCK, sig_lo|sig_hi) failed"
@@ -399,19 +399,19 @@ pub extern "C" fn _start() -> ! {
     // `pthread_cancel(3)`'s own genuine `sigaction(SIGCANCEL, ...)`/`pthread_kill(t, SIGCANCEL)`
     // calls (see CLAUDE.md's own history of this fix). SIGRTMIN/SIGRTMAX themselves are accepted. ---
     check!(
-        sigaction(32, rt_handler as u64, SA_SIGINFO).is_ok(),
+        sigaction(32, rt_handler as *const () as u64, SA_SIGINFO).is_ok(),
         "sigaction(32) wasn't accepted"
     );
     check!(
-        sigaction(33, rt_handler as u64, SA_SIGINFO).is_ok(),
+        sigaction(33, rt_handler as *const () as u64, SA_SIGINFO).is_ok(),
         "sigaction(33) wasn't accepted"
     );
     check!(
-        sigaction(34, rt_handler as u64, SA_SIGINFO).is_ok(),
+        sigaction(34, rt_handler as *const () as u64, SA_SIGINFO).is_ok(),
         "sigaction(34) wasn't accepted"
     );
     check!(
-        sigaction(SIGRTMAX + 1, rt_handler as u64, SA_SIGINFO) == Err(EINVAL),
+        sigaction(SIGRTMAX + 1, rt_handler as *const () as u64, SA_SIGINFO) == Err(EINVAL),
         "sigaction(SIGRTMAX + 1) wasn't EINVAL"
     );
     // No `kill(pid, 32)`-is-EINVAL check here any more: 32 is real, valid, deliverable signal
@@ -422,11 +422,11 @@ pub extern "C" fn _start() -> ! {
         "sigqueue(SIGRTMAX + 1) wasn't EINVAL"
     );
     check!(
-        sigaction(SIGRTMIN, rt_handler as u64, SA_SIGINFO).is_ok(),
+        sigaction(SIGRTMIN, rt_handler as *const () as u64, SA_SIGINFO).is_ok(),
         "sigaction(SIGRTMIN) at the boundary wasn't accepted"
     );
     check!(
-        sigaction(SIGRTMAX, rt_handler as u64, SA_SIGINFO).is_ok(),
+        sigaction(SIGRTMAX, rt_handler as *const () as u64, SA_SIGINFO).is_ok(),
         "sigaction(SIGRTMAX) at the boundary wasn't accepted"
     );
     write_bytes(b"rt-signal-syscall-smoke: part 5 (EINVAL boundary validation) OK\n");
