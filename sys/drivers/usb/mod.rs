@@ -25,7 +25,7 @@ mod xhci;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use spin::Mutex;
-use x86_64::structures::paging::{FrameAllocator, Mapper, Size4KiB};
+use x86_64::structures::paging::{FrameAllocator, FrameDeallocator, Mapper, Size4KiB};
 use x86_64::{PhysAddr, VirtAddr};
 
 use crate::serial_println;
@@ -61,7 +61,7 @@ static STATE: Mutex<Option<UsbState>> = Mutex::new(None);
 /// at boot, before module loading (same ordering `drivers::rtl8139::init` already uses) so a USB
 /// keyboard is live before `hush` is spawned.
 pub fn init(
-    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+    frame_allocator: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
     mapper: &mut impl Mapper<Size4KiB>,
     phys_mem_offset: VirtAddr,
 ) {
@@ -76,13 +76,14 @@ pub fn init(
     // (not the hubs) to dispatch by what they are.
     let mut keyboard = None;
     let mut storage = alloc::vec::Vec::new();
+    let mut budget = enumerate::Budget::new();
     for port in 1..=controller.max_ports() {
         let Some(speed) = controller.reset_port(port) else {
             continue;
         };
         serial_println!("[usb] device connected on port {} (speed id {})", port, speed);
         let mut leaves = alloc::vec::Vec::new();
-        enumerate::walk(&mut controller, frame_allocator, phys_mem_offset, port, 0, 0, None, speed, &mut leaves);
+        enumerate::walk(&mut controller, frame_allocator, phys_mem_offset, &mut budget, port, 0, 0, None, speed, &mut leaves);
         for mut dev in leaves {
             let slot = dev.slot_id;
             if keyboard.is_none()
@@ -100,6 +101,7 @@ pub fn init(
                 }
                 None => {
                     serial_println!("[usb] slot {}: not a HID boot keyboard or BOT mass storage -- skipping", slot);
+                    enumerate::release(&mut controller, frame_allocator, dev);
                 }
             }
         }

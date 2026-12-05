@@ -71,6 +71,7 @@ mod trb_type {
     pub const STATUS_STAGE: u8 = 4;
     pub const LINK: u8 = 6;
     pub const ENABLE_SLOT_CMD: u8 = 9;
+    pub const DISABLE_SLOT_CMD: u8 = 10;
     pub const ADDRESS_DEVICE_CMD: u8 = 11;
     pub const CONFIGURE_ENDPOINT_CMD: u8 = 12;
     pub const EVALUATE_CONTEXT_CMD: u8 = 13;
@@ -631,6 +632,22 @@ impl Xhci {
         self.ring_doorbell(0, 0);
         let evt = self.wait_for_command_completion(trb_phys)?;
         (evt.completion_code() == COMPLETION_SUCCESS).then(|| evt.slot_id())
+    }
+
+    /// Gives a slot back to the controller (xHCI 4.6.4) and clears its DCBAA entry. Once this
+    /// returns true the controller no longer touches the slot's contexts or rings, so their pages
+    /// may be freed; on false (a timeout or an error) it might still, so they must be leaked.
+    pub(crate) fn disable_slot(&mut self, slot_id: u8) -> bool {
+        let control = ((trb_type::DISABLE_SLOT_CMD as u32) << 10) | ((slot_id as u32) << 24);
+        let trb_phys = self.cmd_ring.enqueue(0, 0, 0, control);
+        self.ring_doorbell(0, 0);
+        let ok = self
+            .wait_for_command_completion(trb_phys)
+            .is_some_and(|e| e.completion_code() == COMPLETION_SUCCESS);
+        if ok {
+            self.set_dcbaa_entry(slot_id, PhysAddr::new(0));
+        }
+        ok
     }
 
     pub(crate) fn address_device(&mut self, slot_id: u8, input_ctx_phys: PhysAddr) -> bool {
