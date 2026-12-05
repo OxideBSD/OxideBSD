@@ -98,11 +98,19 @@ fi
 # an always-on USB one would double-push every keystroke.
 if [ "${OXIDEBSD_QEMU_USB:-0}" = 1 ]; then
     set -- "$@" -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0
-    # A USB mass-storage stick on that controller: $OXIDEBSD_QEMU_USB_DISK is its backing image
-    # (raw). Exercises Bulk-Only Transport (INSTALLER.md step 5).
+    # $OXIDEBSD_QEMU_USB_HUB=1 interposes a USB hub, so the stick enumerates behind it (route
+    # strings, hub class config, TT; INSTALLER.md step 5). The stick hangs off the hub, not the
+    # root port.
+    storage_port=""
+    if [ "${OXIDEBSD_QEMU_USB_HUB:-0}" = 1 ]; then
+        set -- "$@" -device usb-hub,bus=xhci.0,port=2
+        storage_port=",port=2.1" # the hub sits on controller port 2; the stick on the hub's port 1
+    fi
+    # A USB mass-storage stick: $OXIDEBSD_QEMU_USB_DISK is its backing image (raw). Exercises
+    # Bulk-Only Transport (INSTALLER.md step 5).
     if [ -n "${OXIDEBSD_QEMU_USB_DISK:-}" ]; then
         set -- "$@" -drive "if=none,id=usbdisk,format=raw,file=$OXIDEBSD_QEMU_USB_DISK" \
-            -device usb-storage,bus=xhci.0,drive=usbdisk
+            -device "usb-storage,bus=xhci.0${storage_port},drive=usbdisk"
     fi
 fi
 

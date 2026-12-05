@@ -70,10 +70,10 @@ pub fn init(
         return;
     };
 
-    // One keyboard (the first found) and every mass-storage device. A port holds one device, so
-    // for each: try the keyboard first (its path is unchanged for a real keyboard), then storage.
-    // A storage device fails the keyboard attempt after being addressed and is then re-addressed
-    // to a fresh slot -- a minor slot leak that a shared enumerator will fold away with hubs.
+    // One keyboard (the first found) and every mass-storage device, over the whole tree below each
+    // root port. `enumerate::walk` addresses each device once -- recursing through hubs, extending
+    // the route string and carrying Transaction Translator info -- and returns the leaf devices
+    // (not the hubs) to dispatch by what they are.
     let mut keyboard = None;
     let mut storage = alloc::vec::Vec::new();
     for port in 1..=controller.max_ports() {
@@ -81,31 +81,26 @@ pub fn init(
             continue;
         };
         serial_println!("[usb] device connected on port {} (speed id {})", port, speed);
-        // Enumerate once (one slot, addressed, descriptors read), then dispatch by what it is --
-        // so a wrong first guess doesn't leave a slot owning the port.
-        let Some(mut dev) =
-            enumerate::enumerate(&mut controller, frame_allocator, phys_mem_offset, port, speed)
-        else {
-            continue;
-        };
-        if keyboard.is_none()
-            && let Some(kb) =
-                hid_keyboard::finish(&mut controller, frame_allocator, phys_mem_offset, &mut dev)
-        {
-            serial_println!("[usb] USB HID keyboard ready on port {}", port);
-            keyboard = Some(kb);
-            continue;
-        }
-        match storage::finish(&mut controller, frame_allocator, phys_mem_offset, &mut dev) {
-            Some(sd) => {
-                serial_println!("[usb] USB mass storage ready on port {} (slot {})", port, sd.slot_id());
-                storage.push(sd);
+        let mut leaves = alloc::vec::Vec::new();
+        enumerate::walk(&mut controller, frame_allocator, phys_mem_offset, port, 0, 0, None, speed, &mut leaves);
+        for mut dev in leaves {
+            let slot = dev.slot_id;
+            if keyboard.is_none()
+                && let Some(kb) =
+                    hid_keyboard::finish(&mut controller, frame_allocator, phys_mem_offset, &mut dev)
+            {
+                serial_println!("[usb] USB HID keyboard ready (slot {})", slot);
+                keyboard = Some(kb);
+                continue;
             }
-            None => {
-                serial_println!(
-                    "[usb] port {}: not a HID boot keyboard or BOT mass-storage device -- skipping",
-                    port
-                );
+            match storage::finish(&mut controller, frame_allocator, phys_mem_offset, &mut dev) {
+                Some(sd) => {
+                    serial_println!("[usb] USB mass storage ready (slot {})", sd.slot_id());
+                    storage.push(sd);
+                }
+                None => {
+                    serial_println!("[usb] slot {}: not a HID boot keyboard or BOT mass storage -- skipping", slot);
+                }
             }
         }
     }

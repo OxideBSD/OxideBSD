@@ -403,7 +403,9 @@ pub(crate) fn finish(
     let mut interrupt_ring = TrbRing::new(int_virt, int_phys);
 
     write_input_control_context(dev.input_virt, (1 << 0) | (1 << ep_dci), 0);
-    write_slot_context(dev.input_virt + 32, dev.speed, dev.port, ep_dci);
+    let mut slot = dev.slot;
+    slot.context_entries = ep_dci;
+    write_slot_context(dev.input_virt + 32, &slot);
     write_endpoint_context(
         dev.input_virt + 32 * (ep_dci as u64 + 1),
         EndpointType::InterruptIn,

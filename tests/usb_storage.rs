@@ -53,7 +53,11 @@ fn main(boot_info: &'static BootInfo) -> ! {
         MARKER,
         "sector 1 should read back its own marker, not sector 0's"
     );
-    assert_eq!(&buf1[MARKER.len()..MARKER.len() + 2], b"_1", "sector 1's suffix");
+    assert_eq!(
+        &buf1[MARKER.len()..MARKER.len() + 2],
+        b"_1",
+        "sector 1's suffix"
+    );
     serial_println!("usb_storage: READ(10) of sector 1 verified distinct from sector 0");
 
     exit_qemu(QemuExitCode::Success);

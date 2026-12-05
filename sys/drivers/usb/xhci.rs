@@ -850,12 +850,62 @@ fn handoff_from_bios(cap_base: VirtAddr, hccparams1: u32) {
 /// 32-byte-context Slot Context fields this driver actually needs to set (xHCI spec 6.2.2). No
 /// hub support -- `route_string` is always 0 (every device this driver handles sits directly on a
 /// root port).
-pub(crate) fn write_slot_context(base: VirtAddr, speed: u8, root_port: u8, context_entries: u8) {
-    let dw0 = ((context_entries as u32) << 27) | ((speed as u32) << 20);
-    let dw1 = (root_port as u32) << 16;
+/// The Slot Context fields this driver sets (xHCI spec 6.2.2). A device on a root port needs only
+/// `route_string == 0`, `hub == false` and no TT; devices behind hubs set the route string, a hub
+/// sets `hub`/`num_ports`/`multi_tt`/`ttt`, and a Full/Low-Speed device behind a High-Speed hub
+/// sets `tt_hub_slot`/`tt_port` so the controller routes its split transactions (`SlotContext::tt`).
+#[derive(Clone, Copy)]
+pub(crate) struct SlotContext {
+    pub route_string: u32,
+    pub speed: u8,
+    pub root_port: u8,
+    pub context_entries: u8,
+    pub hub: bool,
+    pub num_ports: u8,
+    pub multi_tt: bool,
+    pub ttt: u8,
+    pub tt_hub_slot: u8,
+    pub tt_port: u8,
+}
+
+impl SlotContext {
+    /// A leaf device (not a hub, no Transaction Translator), on `root_port` at `route_string`
+    /// (0 directly on the root port), with one context entry (the default control endpoint).
+    pub(crate) fn new(route_string: u32, speed: u8, root_port: u8) -> Self {
+        SlotContext {
+            route_string,
+            speed,
+            root_port,
+            context_entries: 1,
+            hub: false,
+            num_ports: 0,
+            multi_tt: false,
+            ttt: 0,
+            tt_hub_slot: 0,
+            tt_port: 0,
+        }
+    }
+
+    /// Records that this device sits behind a High-Speed hub (slot `hub_slot`, downstream port
+    /// `port`) and so needs the hub's Transaction Translator -- set only for a Full/Low-Speed
+    /// device (a High/SuperSpeed device talks to the controller directly).
+    pub(crate) fn tt(&mut self, hub_slot: u8, port: u8) {
+        self.tt_hub_slot = hub_slot;
+        self.tt_port = port;
+    }
+}
+
+pub(crate) fn write_slot_context(base: VirtAddr, c: &SlotContext) {
+    let dw0 = ((c.context_entries as u32) << 27)
+        | ((c.hub as u32) << 26)
+        | ((c.multi_tt as u32) << 25)
+        | ((c.speed as u32) << 20)
+        | (c.route_string & 0x000F_FFFF);
+    let dw1 = ((c.num_ports as u32) << 24) | ((c.root_port as u32) << 16);
+    let dw2 = ((c.ttt as u32) << 16) | ((c.tt_port as u32) << 8) | (c.tt_hub_slot as u32);
     write32(base, dw0);
     write32(base + 4, dw1);
-    write32(base + 8, 0);
+    write32(base + 8, dw2);
     write32(base + 12, 0);
 }
 

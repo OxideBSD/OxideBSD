@@ -97,11 +97,16 @@ case "$TEST_NAME" in
         # The disk registry (INSTALLER.md §5.1): more disks than the system's, below.
         DISK_REGISTRY_TEST=1
         ;;
-    usb_storage)
+    usb_storage|usb_hub)
         # A QEMU usb-storage stick on the xHCI controller (INSTALLER.md step 5), its first two
-        # sectors carrying markers the test reads back over Bulk-Only Transport.
+        # sectors carrying markers the test reads back over Bulk-Only Transport. usb_hub interposes
+        # a USB hub, so the stick enumerates behind it (route strings, hub config).
         OXIDEBSD_QEMU_USB=1
         export OXIDEBSD_QEMU_USB
+        if [ "$TEST_NAME" = usb_hub ]; then
+            OXIDEBSD_QEMU_USB_HUB=1
+            export OXIDEBSD_QEMU_USB_HUB
+        fi
         USB_IMG="target/images/usb_test.img"
         mkdir -p target/images
         rm -f "$USB_IMG"

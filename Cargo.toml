@@ -267,6 +267,10 @@ name = "usb_storage"
 harness = false
 
 [[test]]
+name = "usb_hub"
+harness = false
+
+[[test]]
 name = "oxfs_persistence_syscall_smoke"
 harness = false
 

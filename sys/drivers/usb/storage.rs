@@ -415,7 +415,9 @@ pub(crate) fn finish(
     let max_dci = in_dci.max(out_dci);
 
     write_input_control_context(dev.input_virt, (1 << 0) | (1 << in_dci) | (1 << out_dci), 0);
-    write_slot_context(dev.input_virt + 32, dev.speed, dev.port, max_dci);
+    let mut slot = dev.slot;
+    slot.context_entries = max_dci;
+    write_slot_context(dev.input_virt + 32, &slot);
     write_endpoint_context(
         dev.input_virt + 32 * (in_dci as u64 + 1),
         EndpointType::BulkIn,
