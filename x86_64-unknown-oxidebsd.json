@@ -18,6 +18,10 @@
     "description": "OxideBSD userland (musl-backed)",
     "host_tools": false,
     "std": true,
+    "standard_library_support": {
+      "supported": ["core", "alloc", "std"],
+      "default": ["core", "alloc", "std"]
+    },
     "tier": 3
   },
   "os": "oxidebsd",

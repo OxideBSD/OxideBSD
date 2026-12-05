@@ -4,8 +4,8 @@ version = 4
 
 [[package]]
 name = "libc"
-version = "0.2.189"
-source = "git+https://github.com/OxideBSD/libc-crate-oxidebsd.git?branch=oxidebsd#1042ed626168c9088998d3461a59a36f8fba403c"
+version = "0.2.191"
+source = "git+https://github.com/OxideBSD/libc-crate-oxidebsd.git?branch=oxidebsd#acf6bebfef926b28f9527f319935bdfc90013190"
 
 [[package]]
 name = "timeout"
