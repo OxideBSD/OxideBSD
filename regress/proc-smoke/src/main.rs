@@ -187,32 +187,39 @@ pub extern "C" fn _start() -> ! {
     write_bytes(b"proc-smoke: chdir /proc/<pid> + getcwd verified\n");
 
     // --- Relative open("stat")/open("cmdline") must match the equivalent absolute reads. ---
-    for leaf in [b"stat".as_slice(), b"cmdline".as_slice()] {
-        let Ok(rfd) = (unsafe { syscall(SYS_OPEN, leaf.as_ptr() as u64, leaf.len() as u64, 0) })
-        else {
-            write_bytes(b"proc-smoke: relative open(stat/cmdline) failed\n");
-            test_exit(false);
-        };
-        let mut abs_leaf_path = [0u8; 48];
-        abs_leaf_path[..pid_path_len].copy_from_slice(&pid_path[..pid_path_len]);
-        abs_leaf_path[pid_path_len] = b'/';
-        abs_leaf_path[pid_path_len + 1..pid_path_len + 1 + leaf.len()].copy_from_slice(leaf);
-        let abs_len = pid_path_len + 1 + leaf.len();
-        let Ok(afd) =
-            (unsafe { syscall(SYS_OPEN, abs_leaf_path.as_ptr() as u64, abs_len as u64, 0) })
-        else {
-            write_bytes(b"proc-smoke: absolute open(stat/cmdline) failed\n");
-            test_exit(false);
-        };
-        let mut rbuf = [0u8; 512];
-        let mut abuf = [0u8; 512];
-        let rn = unsafe { syscall(SYS_READ, rfd, rbuf.as_mut_ptr() as u64, rbuf.len() as u64) };
-        let an = unsafe { syscall(SYS_READ, afd, abuf.as_mut_ptr() as u64, abuf.len() as u64) };
-        let _ = unsafe { syscall(SYS_CLOSE, rfd, 0, 0) };
-        let _ = unsafe { syscall(SYS_CLOSE, afd, 0, 0) };
-        if rn.is_err() || rn != an || rbuf != abuf {
-            write_bytes(b"proc-smoke: relative/absolute stat|cmdline content mismatch\n");
-            test_exit(false);
+    // `stat` holds this process's CPU times, which a timer tick between the two reads can move,
+    // so a mismatch is retried: a relative open reaching the wrong file differs every time.
+    'leaf: for leaf in [b"stat".as_slice(), b"cmdline".as_slice()] {
+        for attempt in 0..5 {
+            let Ok(rfd) = (unsafe { syscall(SYS_OPEN, leaf.as_ptr() as u64, leaf.len() as u64, 0) })
+            else {
+                write_bytes(b"proc-smoke: relative open(stat/cmdline) failed\n");
+                test_exit(false);
+            };
+            let mut abs_leaf_path = [0u8; 48];
+            abs_leaf_path[..pid_path_len].copy_from_slice(&pid_path[..pid_path_len]);
+            abs_leaf_path[pid_path_len] = b'/';
+            abs_leaf_path[pid_path_len + 1..pid_path_len + 1 + leaf.len()].copy_from_slice(leaf);
+            let abs_len = pid_path_len + 1 + leaf.len();
+            let Ok(afd) =
+                (unsafe { syscall(SYS_OPEN, abs_leaf_path.as_ptr() as u64, abs_len as u64, 0) })
+            else {
+                write_bytes(b"proc-smoke: absolute open(stat/cmdline) failed\n");
+                test_exit(false);
+            };
+            let mut rbuf = [0u8; 512];
+            let mut abuf = [0u8; 512];
+            let rn = unsafe { syscall(SYS_READ, rfd, rbuf.as_mut_ptr() as u64, rbuf.len() as u64) };
+            let an = unsafe { syscall(SYS_READ, afd, abuf.as_mut_ptr() as u64, abuf.len() as u64) };
+            let _ = unsafe { syscall(SYS_CLOSE, rfd, 0, 0) };
+            let _ = unsafe { syscall(SYS_CLOSE, afd, 0, 0) };
+            if rn.is_ok() && rn == an && rbuf == abuf {
+                continue 'leaf;
+            }
+            if attempt == 4 {
+                write_bytes(b"proc-smoke: relative/absolute stat|cmdline content mismatch\n");
+                test_exit(false);
+            }
         }
     }
     write_bytes(b"proc-smoke: relative stat/cmdline reads verified\n");
