@@ -1542,9 +1542,14 @@ pub(crate) extern "C" fn oxidebsd_sys_fstatfs(fd: u64, buf_ptr: u64, _a2: u64, _
 
 /// `posix_fallocate(3)`'s system call: `EINVAL` for a descriptor not open for writing, as oxfs had
 /// it.
-pub(crate) extern "C" fn oxidebsd_sys_fallocate(fd: u64, _mode: u64, offset: u64, len: u64) -> i64 {
+pub(crate) extern "C" fn oxidebsd_sys_fallocate(fd: u64, mode: u64, offset: u64, len: u64) -> i64 {
     let _g = enter();
     ret((|| {
+        // `posix_fallocate` passes 0; Linux's other modes (hole punching, keep-size, ...) are not
+        // supported, and are refused rather than taken for a plain allocation.
+        if mode != 0 {
+            return Err(EOPNOTSUPP);
+        }
         let real_fd = fd::real_fd_of(fd).ok_or(EBADF)?;
         let (_, flag, _, _) = fd::file_of(real_fd).ok_or(EBADF)?;
         let vp = fd_vnode(fd)?;

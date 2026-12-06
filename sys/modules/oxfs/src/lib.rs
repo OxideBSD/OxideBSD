@@ -148,6 +148,12 @@ impl InodeTable {
 
 const NO_OWNER: u32 = u32::MAX;
 
+/// Zeros for a hole to read (`read_inode_with`).
+static ZEROS: [u8; BLOCK_SIZE] = [0; BLOCK_SIZE];
+
+/// The longest a file can be: what its direct, indirect and double-indirect blocks address.
+const MAX_FILE_BYTES: u64 = ((DIRECT_BLOCKS + PTRS_PER_INDIRECT + PTRS_PER_DOUBLE_INDIRECT) * BLOCK_SIZE) as u64;
+
 /// Bitmap block and bit for disk block `n`.
 fn bitmap_position(n: u32) -> (u32, usize) {
     (n / BITS_PER_BITMAP_BLOCK, (n % BITS_PER_BITMAP_BLOCK) as usize)
@@ -674,15 +680,87 @@ impl Fs {
             let file_off = position + written;
             let block_index = file_off / BLOCK_SIZE;
             let in_block_off = file_off % BLOCK_SIZE;
-            let Some(blk) = self.inode_block_at(&inode, block_index) else {
-                break;
-            };
-            let block = self.read_block(blk);
             let chunk = (n - written).min(BLOCK_SIZE - in_block_off);
-            sink(&block[in_block_off..in_block_off + chunk])?;
+            match self.inode_block_at(&inode, block_index) {
+                Some(blk) => {
+                    let block = self.read_block(blk);
+                    sink(&block[in_block_off..in_block_off + chunk])?;
+                }
+                // A hole (a file made longer, or written past its end, has no blocks for what
+                // lies between): zeros, as POSIX says.
+                None => sink(&ZEROS[in_block_off..in_block_off + chunk])?,
+            }
             written += chunk;
         }
         Ok(written)
+    }
+
+    /// Frees the data blocks `inode` addresses from block index `keep` on, and the index blocks that
+    /// are left addressing nothing, setting the pointers to `NO_BLOCK` (the caller writes `inode`).
+    fn truncate_inode_blocks(&mut self, inode: &mut Inode, keep: usize) {
+        for i in keep.min(DIRECT_BLOCKS)..DIRECT_BLOCKS {
+            if inode.direct[i] != NO_BLOCK {
+                self.free_block(inode.direct[i]);
+                inode.direct[i] = NO_BLOCK;
+            }
+        }
+        if inode.indirect != NO_BLOCK {
+            let from = keep.saturating_sub(DIRECT_BLOCKS);
+            if from == 0 {
+                self.free_index_block(inode.indirect);
+                inode.indirect = NO_BLOCK;
+            } else if from < PTRS_PER_INDIRECT {
+                self.clear_index_tail(inode.indirect, from);
+            }
+        }
+        if inode.double_indirect != NO_BLOCK {
+            let from = keep.saturating_sub(DIRECT_BLOCKS + PTRS_PER_INDIRECT);
+            if from == 0 {
+                for slot in 0..PTRS_PER_INDIRECT {
+                    let inner = self.read_index_ptr(inode.double_indirect, slot);
+                    if inner != NO_BLOCK {
+                        self.free_index_block(inner);
+                    }
+                }
+                self.free_block(inode.double_indirect);
+                inode.double_indirect = NO_BLOCK;
+            } else if from < PTRS_PER_DOUBLE_INDIRECT {
+                let (outer_keep, inner_keep) = (from / PTRS_PER_INDIRECT, from % PTRS_PER_INDIRECT);
+                for slot in outer_keep..PTRS_PER_INDIRECT {
+                    let inner = self.read_index_ptr(inode.double_indirect, slot);
+                    if inner == NO_BLOCK {
+                        continue;
+                    }
+                    if slot == outer_keep && inner_keep > 0 {
+                        self.clear_index_tail(inner, inner_keep);
+                    } else {
+                        self.free_index_block(inner);
+                        self.clear_index_tail_slot(inode.double_indirect, slot);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Frees the data blocks index block `ib` points to from slot `from` on, and clears those slots.
+    fn clear_index_tail(&mut self, ib: u32, from: usize) {
+        let mut block = self.read_block(ib);
+        for slot in from..PTRS_PER_INDIRECT {
+            let off = slot * 4;
+            let b = u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
+            if b != NO_BLOCK {
+                self.free_block(b);
+                block[off..off + 4].copy_from_slice(&NO_BLOCK.to_le_bytes());
+            }
+        }
+        self.write_index_block(ib, &block);
+    }
+
+    /// Sets slot `slot` of index block `ib` to `NO_BLOCK` (its target already freed).
+    fn clear_index_tail_slot(&mut self, ib: u32, slot: usize) {
+        let mut block = self.read_block(ib);
+        block[slot * 4..slot * 4 + 4].copy_from_slice(&NO_BLOCK.to_le_bytes());
+        self.write_index_block(ib, &block);
     }
 
     /// Writes `content` as `inode_num`'s complete contents (replacing whatever was there before),
@@ -731,23 +809,30 @@ impl Fs {
     /// newly added region, block by block; shrinking touches no block content at all (bytes past
     /// the new `size` become unreachable, and a later grow back past them zero-fills over them
     /// again, POSIX's "grow into a hole reads as zero").
+    /// Gives `inode_num` the size `new_size`. Growing allocates nothing: the new space is a hole,
+    /// read as zeros and given blocks as it is written (a file made 4 GiB longer by `ftruncate`, or
+    /// by a write far past its end, used to be filled block by block in one system call, which
+    /// nothing can interrupt, and which could not be undone when the disk filled). Shrinking frees
+    /// the blocks wholly past the new end. In both, the bytes of the last block past the boundary
+    /// are zeroed, so what was cut off never comes back when the file grows. `false` for a size
+    /// no file here can have (`MAX_FILE_BYTES`).
     fn resize_inode_data(&mut self, inode_num: u32, new_size: usize) -> bool {
+        if new_size as u64 > MAX_FILE_BYTES {
+            return false;
+        }
         self.delayed(inode_num, |fs| {
-            let old_size = fs.read_inode(inode_num).size as usize;
-            let mut pos = old_size;
-            while pos < new_size {
-                let block_index = pos / BLOCK_SIZE;
-                let in_block_off = pos % BLOCK_SIZE;
-                let Some(blk) = fs.inode_ensure_block_at(inode_num, block_index) else {
-                    return false;
-                };
-                let mut block = fs.read_block(blk);
-                let chunk = (new_size - pos).min(BLOCK_SIZE - in_block_off);
-                block[in_block_off..in_block_off + chunk].fill(0);
-                fs.write_block(blk, &block);
-                pos += chunk;
-            }
             let mut inode = fs.read_inode(inode_num);
+            let old_size = inode.size as usize;
+            if new_size < old_size {
+                fs.truncate_inode_blocks(&mut inode, new_size.div_ceil(BLOCK_SIZE));
+            }
+            let boundary = old_size.min(new_size);
+            let in_block_off = boundary % BLOCK_SIZE;
+            if in_block_off != 0 && let Some(blk) = fs.inode_block_at(&inode, boundary / BLOCK_SIZE) {
+                let mut block = fs.read_block(blk);
+                block[in_block_off..].fill(0);
+                fs.write_block(blk, &block);
+            }
             inode.size = new_size as u64;
             let now = unsafe { oxidebsd_unix_time() };
             inode.mtime = now;
@@ -755,6 +840,30 @@ impl Fs {
             fs.write_inode(inode_num, inode);
             true
         })
+    }
+
+    /// Gives `inode_num` real blocks for `[offset, offset + len)` (`fallocate`: the space is
+    /// promised), extending the file if the range ends past its end. Blocks the file already has are
+    /// left as they are; holes in the range get zeroed ones. Refused at once, with nothing allocated,
+    /// when the file could not be that long or the disk has not the blocks (the check is an upper
+    /// bound: it counts blocks the file already has as needed).
+    fn allocate_inode_data(&mut self, inode_num: u32, offset: usize, len: usize) -> bool {
+        let end = offset.saturating_add(len);
+        if end as u64 > MAX_FILE_BYTES {
+            return false;
+        }
+        let (first, last) = (offset / BLOCK_SIZE, end.div_ceil(BLOCK_SIZE));
+        let free: u64 = self.free_counts.iter().map(|&c| u64::from(c)).sum();
+        if last.saturating_sub(first) as u64 > free {
+            return false;
+        }
+        // `alloc_block` hands out zeroed blocks, so nothing here writes a block twice.
+        let ok = self.delayed(inode_num, |fs| (first..last).all(|index| fs.inode_ensure_block_at(inode_num, index).is_some()));
+        if !ok {
+            return false;
+        }
+        let old_size = self.read_inode(inode_num).size as usize;
+        end <= old_size || self.resize_inode_data(inode_num, end)
     }
 
     /// A write transfer (`uio`) into `inode_num` at `position`: straight into the block pool. The

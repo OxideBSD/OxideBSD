@@ -18,6 +18,7 @@ const VFS_EISDIR: i32 = 21;
 const VFS_EINVAL: i32 = 22;
 const VFS_ENOMEM: i32 = 12;
 const VFS_ENOSPC: i32 = 28;
+const VFS_EFBIG: i32 = 27;
 const VFS_EMLINK: i32 = 31;
 const VFS_ENOTEMPTY: i32 = 39;
 
@@ -609,8 +610,11 @@ extern "C" fn oxfs_vop_setattr(vp: *mut Vnode, vap: *const Vattr, _cred: *const 
         if fs.read_inode(n).kind == InodeKind::Dir {
             return VFS_EISDIR;
         }
+        if va.va_size > MAX_FILE_BYTES {
+            return VFS_EFBIG;
+        }
         if !fs.resize_inode_data(n, va.va_size as usize) {
-            return VFS_ENOSPC;
+            return VFS_EFBIG;
         }
     }
     let mut inode = fs.read_inode(n);
@@ -699,11 +703,7 @@ extern "C" fn oxfs_vop_inactive(vp: *mut Vnode) -> i32 {
 extern "C" fn oxfs_vop_allocate(vp: *mut Vnode, offset: u64, len: u64) -> i32 {
     let fs = fs_of(vp);
     let n = inode_of(vp);
-    let target = offset.saturating_add(len) as usize;
-    if fs.read_inode(n).size as usize >= target {
-        return 0;
-    }
-    if fs.resize_inode_data(n, target) { 0 } else { VFS_ENOSPC }
+    if fs.allocate_inode_data(n, offset as usize, len as usize) { 0 } else { VFS_ENOSPC }
 }
 
 /// File block `lblkno` to its sector on the disk, and how many blocks after it follow contiguously
