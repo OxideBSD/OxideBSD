@@ -511,18 +511,17 @@ pub fn handle_packet(payload: &[u8], src_ip: Ipv4Addr, dst_ip: Ipv4Addr) {
         return;
     }
 
+    // A segment to no connection and no listener gets a reset (RFC 793 page 36), unless it is one.
+    // One that carries an ACK is answered with a bare RST whose sequence number is what it
+    // acknowledged, which is the number its sender will accept; one without an ACK, with RST|ACK
+    // from sequence 0 acknowledging all it sent.
     if flags & FLAG_RST == 0 {
-        let _ = send_segment(
-            dst_ip,
-            dst_port,
-            src_ip,
-            src_port,
-            0,
-            seq.wrapping_add(1),
-            FLAG_RST | FLAG_ACK,
-            0,
-            &[],
-        );
+        if flags & FLAG_ACK != 0 {
+            let _ = send_segment(dst_ip, dst_port, src_ip, src_port, ack, 0, FLAG_RST, 0, &[]);
+        } else {
+            let len = data.len() as u32 + (flags & FLAG_SYN != 0) as u32 + (flags & FLAG_FIN != 0) as u32;
+            let _ = send_segment(dst_ip, dst_port, src_ip, src_port, 0, seq.wrapping_add(len), FLAG_RST | FLAG_ACK, 0, &[]);
+        }
     }
 }
 
@@ -603,18 +602,61 @@ fn handle_new_syn(local_ip: Ipv4Addr, local_port: u16, remote_ip: Ipv4Addr, remo
     );
 }
 
+/// What a reset segment does to a connection.
+enum RstVerdict {
+    /// It is valid: the connection ends.
+    Reset { refused: bool },
+    /// It might be genuine but isn't exact: answer with an ACK the real peer can use to send a
+    /// better one, and keep the connection (RFC 5961 section 3.2).
+    Challenge,
+    Ignore,
+}
+
+/// A reset ends a connection only if the peer could really have sent it. An attacker who knows the
+/// four addresses and ports but sees none of the traffic has to guess a 32-bit sequence number, so
+/// anything but the exact next one is not enough (RFC 5961 section 3.2); one in the window earns a
+/// challenge ACK, and the rest is ignored. While connecting, a reset counts only if it acknowledges
+/// our SYN (RFC 793).
+fn handle_rst(real_fd: u64, seq: u32, ack: u32, flags: u8) {
+    let mut state = STATE.lock();
+    let verdict = match state.sockets.get(&real_fd) {
+        Some(TcpSocket::Connection(conn)) => match conn.state {
+            ConnState::SynSent if flags & FLAG_ACK != 0 && ack == conn.send_next => {
+                RstVerdict::Reset { refused: true }
+            }
+            ConnState::SynSent | ConnState::Closed => RstVerdict::Ignore,
+            _ if seq == conn.recv_next => RstVerdict::Reset { refused: false },
+            _ if seq.wrapping_sub(conn.recv_next) < window_for(conn.recv_buf.len()) as u32 => {
+                RstVerdict::Challenge
+            }
+            _ => RstVerdict::Ignore,
+        },
+        _ => RstVerdict::Ignore,
+    };
+    match verdict {
+        RstVerdict::Reset { refused } => {
+            let unowned = is_unowned(&state, real_fd);
+            teardown(&mut state, real_fd);
+            if !unowned {
+                state.errors.insert(real_fd, if refused { ECONNREFUSED } else { ECONNRESET });
+            }
+        }
+        RstVerdict::Challenge => {
+            let Some(TcpSocket::Connection(c)) = state.sockets.get(&real_fd) else {
+                return;
+            };
+            let (lip, lport, rip, rport, snd, rcv, win) =
+                (c.local_ip, c.local_port, c.remote_ip, c.remote_port, c.send_next, c.recv_next, window_for(c.recv_buf.len()));
+            drop(state);
+            let _ = send_segment(lip, lport, rip, rport, snd, rcv, FLAG_ACK, win, &[]);
+        }
+        RstVerdict::Ignore => {}
+    }
+}
+
 fn handle_for_connection(real_fd: u64, seq: u32, ack: u32, flags: u8, data: &[u8]) {
     if flags & FLAG_RST != 0 {
-        let mut state = STATE.lock();
-        let refused = matches!(
-            state.sockets.get(&real_fd),
-            Some(TcpSocket::Connection(Connection { state: ConnState::SynSent, .. }))
-        );
-        let unowned = is_unowned(&state, real_fd);
-        teardown(&mut state, real_fd);
-        if !unowned {
-            state.errors.insert(real_fd, if refused { ECONNREFUSED } else { ECONNRESET });
-        }
+        handle_rst(real_fd, seq, ack, flags);
         return;
     }
 

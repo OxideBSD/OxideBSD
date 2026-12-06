@@ -53,6 +53,8 @@ const STEP_ARP_CACHE: u64 = 7;
 const STEP_HEAP: u64 = 8;
 const STEP_SYN_FLOOD: u64 = 9;
 const STEP_TICKS: u64 = 10;
+const STEP_RST: u64 = 11;
+const STEP_STRAY: u64 = 12;
 
 /// Rounds of fuzzing, and frames per round. Fixed seeds (`SEED_BASE + round`), so a run repeats
 /// exactly.
@@ -297,6 +299,42 @@ pub extern "C" fn _start() -> ! {
             fail(b"a packet was handled wrongly (see above)");
         }
         write_bytes(b"\n");
+    }
+    // A reset aimed at a connection: only the exact next sequence number may end it. (delta, what,
+    // the connection should survive.)
+    let resets: [(u64, &[u8], bool); 4] = [
+        (0, b"a RST with exactly the next sequence number (the connection ends)", false),
+        (1, b"a RST just inside the window, not exact (a challenge ACK, the connection stays)", true),
+        (30_000, b"a RST well inside the window, not exact", true),
+        (0x4000_0000, b"a RST far outside the window", true),
+    ];
+    for (delta, what, survives) in resets {
+        let alive = match step(STEP_RST, delta, 1, 0) {
+            Ok(a) => a != 0,
+            Err(_) => fail(b"reset probe step"),
+        };
+        write_bytes(b"net-fuzz: probe: ");
+        write_bytes(what);
+        write_bytes(if alive { b": the connection survived" } else { b": the connection ended" });
+        if alive != survives {
+            write_bytes(b" -- WRONG\n");
+            fail(b"a reset was handled wrongly (see above)");
+        }
+        write_bytes(b"\n");
+    }
+    // A segment to a closed port: the reset RFC 793 asks for. With an ACK, a bare RST at the
+    // sequence number it acknowledged (what its sender will accept); without, RST|ACK from 0.
+    for (kind, what) in [(0u64, &b"a stray ACK segment (a bare RST at its acknowledged number)"[..]), (1, b"a stray data segment with no ACK (RST|ACK, acknowledging it)")] {
+        let ok = match step(STEP_STRAY, kind, 0, 0) {
+            Ok(r) => r != 0,
+            Err(_) => fail(b"stray probe step"),
+        };
+        write_bytes(b"net-fuzz: probe: ");
+        write_bytes(what);
+        write_bytes(if ok { b": the right reset\n" } else { b": the WRONG answer\n" });
+        if !ok {
+            fail(b"a segment to a closed port got the wrong reset");
+        }
     }
     match step(STEP_ARP_STALL, 0, 0, 0) {
         Ok(ms) => {

@@ -56,6 +56,8 @@ const STEP_ARP_CACHE: u64 = 7;
 const STEP_HEAP: u64 = 8;
 const STEP_SYN_FLOOD: u64 = 9;
 const STEP_TICKS: u64 = 10;
+const STEP_RST: u64 = 11;
+const STEP_STRAY: u64 = 12;
 const UDP_PORTS: [u16; 3] = [7100, 7101, 7102];
 const LISTEN_PORT: u16 = 7103;
 
@@ -86,11 +88,15 @@ static TX_BAD: AtomicU64 = AtomicU64::new(0);
 /// The most recent frames handed to the stack, printed if the kernel panics.
 static LAST: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
 
+/// The last frame the stack transmitted.
+static LAST_TX: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
 struct FuzzNic;
 
 impl NicDriver for FuzzNic {
     fn send(&mut self, frame: &[u8]) -> Result<(), NicError> {
         TX_FRAMES.fetch_add(1, Ordering::Relaxed);
+        *LAST_TX.lock() = frame.to_vec();
         if let Err(why) = check_tx(frame) {
             if TX_BAD.fetch_add(1, Ordering::Relaxed) < 6 {
                 serial_println!("net-fuzz: INVALID TRANSMITTED FRAME ({})", why);
@@ -866,6 +872,57 @@ fn arp_stall() -> i64 {
     ((tsc::now() - started) / tsc::ms_to_cycles(1).max(1)) as i64
 }
 
+/// Opens a fresh connection, has the synthetic peer send it one RST with sequence number
+/// `peer_next + delta`, and says whether the connection is still there (1) or not (0). A blind
+/// attacker knows the addresses and ports and has to guess the sequence number: only the exact
+/// next one may reset a connection (RFC 5961 section 3.2).
+fn rst_probe(delta: u32, with_ack: bool) -> i64 {
+    seed_arp();
+    let saved = *CONN.lock();
+    if establish() != 0 {
+        return -1;
+    }
+    let conn = CONN.lock().unwrap();
+    let seq = conn.peer_next.wrapping_add(delta);
+    let flags = if with_ack { FLAG_RST | FLAG_ACK } else { FLAG_RST };
+    let rst = tcp_segment(PEER_IP, ipv4::GUEST_IP, conn.peer_port, LISTEN_PORT, seq, 0, flags, 0, &[], &[], Sum::Valid);
+    let ip = ip_packet(PEER_IP, ipv4::GUEST_IP, 6, &rst, &IpOpts::default());
+    deliver(eth_frame(OUR_MAC, PEER_MAC, 0x0800, &ip));
+    let alive = tcp::debug_connection_for(LISTEN_PORT, PEER_IP, conn.peer_port).is_some();
+    *CONN.lock() = saved;
+    alive as i64
+}
+
+/// A TCP segment from the peer to a port nothing listens on and no connection uses, and what the
+/// stack answers: (1) if it is the reset RFC 793 asks for, else 0. `kind` 0: a segment with an ACK
+/// (acknowledging 0xABCD), which wants a bare RST with that sequence number; 1: one without, 5 bytes
+/// of data from sequence 777, which wants RST|ACK, sequence 0, acknowledging 782.
+fn stray_probe(kind: u64) -> i64 {
+    seed_arp();
+    let (seq, ack, flags, data): (u32, u32, u8, &[u8]) = if kind == 0 {
+        (777, 0xABCD, FLAG_ACK, &[])
+    } else {
+        (777, 0, FLAG_PSH, b"hello")
+    };
+    let seg = tcp_segment(PEER_IP, ipv4::GUEST_IP, 42000, 7999, seq, ack, flags, 8192, &[], data, Sum::Valid);
+    let ip = ip_packet(PEER_IP, ipv4::GUEST_IP, 6, &seg, &IpOpts::default());
+    LAST_TX.lock().clear();
+    deliver(eth_frame(OUR_MAC, PEER_MAC, 0x0800, &ip));
+    let tx = LAST_TX.lock();
+    // Ethernet (14) + IPv4 without options (20), then the TCP header.
+    if tx.len() < 14 + 20 + 20 || tx[14 + 9] != 6 {
+        return 0;
+    }
+    let t = &tx[34..];
+    let (rseq, rack, rflags) = (u32::from_be_bytes([t[4], t[5], t[6], t[7]]), u32::from_be_bytes([t[8], t[9], t[10], t[11]]), t[13]);
+    let ok = if kind == 0 {
+        rflags == FLAG_RST && rseq == 0xABCD
+    } else {
+        rflags == FLAG_RST | FLAG_ACK && rseq == 0 && rack == 782
+    };
+    ok as i64
+}
+
 /// `n` SYNs to the listener from as many distinct sources: a SYN flood. How many KiB the kernel
 /// heap grew by (the stack should bound what a half-open connection can cost it).
 fn syn_flood(n: u64) -> i64 {
@@ -898,6 +955,8 @@ extern "C" fn net_fuzz_handler(step: u64, a1: u64, a2: u64, _a3: u64) -> i64 {
         STEP_HEAP => (oxidebsd::memory::allocator::heap_used() / 1024) as i64,
         STEP_SYN_FLOOD => syn_flood(a1),
         STEP_TICKS => oxidebsd::cpu::interrupts::ticks() as i64,
+        STEP_RST => rst_probe(a1 as u32, a2 != 0),
+        STEP_STRAY => stray_probe(a1),
         STEP_POLL => {
             oxidebsd::net::poll();
             0
