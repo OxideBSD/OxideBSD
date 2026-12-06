@@ -53,6 +53,9 @@ const STEP_PROBE: u64 = 4;
 const STEP_ARP_STALL: u64 = 5;
 const STEP_POLL: u64 = 6;
 const STEP_ARP_CACHE: u64 = 7;
+const STEP_HEAP: u64 = 8;
+const STEP_SYN_FLOOD: u64 = 9;
+const STEP_TICKS: u64 = 10;
 const UDP_PORTS: [u16; 3] = [7100, 7101, 7102];
 const LISTEN_PORT: u16 = 7103;
 
@@ -863,6 +866,23 @@ fn arp_stall() -> i64 {
     ((tsc::now() - started) / tsc::ms_to_cycles(1).max(1)) as i64
 }
 
+/// `n` SYNs to the listener from as many distinct sources: a SYN flood. How many KiB the kernel
+/// heap grew by (the stack should bound what a half-open connection can cost it).
+fn syn_flood(n: u64) -> i64 {
+    seed_arp();
+    let before = oxidebsd::memory::allocator::heap_used();
+    for i in 0..n {
+        // Off-subnet sources, answered through the gateway's (known) MAC.
+        let src = [100, 64, (i >> 8) as u8, i as u8 | 1];
+        let port = 1024 + (i % 60000) as u16;
+        let syn = tcp_segment(src, ipv4::GUEST_IP, port, LISTEN_PORT, i as u32, 0, FLAG_SYN, 8192, &[], &[], Sum::Valid);
+        let ip = ip_packet(src, ipv4::GUEST_IP, 6, &syn, &IpOpts::default());
+        deliver(eth_frame(OUR_MAC, GATEWAY_MAC, 0x0800, &ip));
+    }
+    let after = oxidebsd::memory::allocator::heap_used();
+    (after.saturating_sub(before) / 1024) as i64
+}
+
 extern "C" fn net_fuzz_handler(step: u64, a1: u64, a2: u64, _a3: u64) -> i64 {
     match step {
         STEP_INIT => {
@@ -875,6 +895,9 @@ extern "C" fn net_fuzz_handler(step: u64, a1: u64, a2: u64, _a3: u64) -> i64 {
         STEP_PROBE => probe(a1),
         STEP_ARP_STALL => arp_stall(),
         STEP_ARP_CACHE => arp_cache_probe(),
+        STEP_HEAP => (oxidebsd::memory::allocator::heap_used() / 1024) as i64,
+        STEP_SYN_FLOOD => syn_flood(a1),
+        STEP_TICKS => oxidebsd::cpu::interrupts::ticks() as i64,
         STEP_POLL => {
             oxidebsd::net::poll();
             0

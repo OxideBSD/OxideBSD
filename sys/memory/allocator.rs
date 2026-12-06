@@ -67,6 +67,13 @@ impl<A> Locked<A> {
 #[global_allocator]
 static ALLOCATOR: Locked<Heap> = Locked::new(Heap::empty());
 
+/// Bytes the kernel heap has handed out now. The frames behind the heap are mapped once, at boot,
+/// so frames in use say nothing about its growth: this does (the network fuzz test watches it for
+/// a leak, and for state an attacker can make the stack keep).
+pub fn heap_used() -> usize {
+    ALLOCATOR.inner.lock().used()
+}
+
 unsafe impl GlobalAlloc for Locked<Heap> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         self.inner

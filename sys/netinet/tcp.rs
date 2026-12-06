@@ -38,6 +38,13 @@ const RETRANSMIT_TICKS: u64 = 100; // ~1s at 100 Hz
 const MAX_RETRANSMITS: u32 = 5;
 const ACCEPT_BACKLOG_MIN: usize = 1;
 const ACCEPT_BACKLOG_MAX: usize = 128;
+/// Connections still in the handshake (SYN received, our SYN-ACK sent), per listening port and in
+/// all. A SYN costs the sender one packet and us a connection's state until it times out (about 6
+/// s), so without a cap a flood from forged addresses uses up the kernel's heap. Past a cap a new
+/// SYN is dropped: the sender's own retransmission asks again. (SYN cookies, which keep no state,
+/// are the way to serve a legitimate client during a flood.)
+const HALF_OPEN_PER_LISTENER: usize = 128;
+const HALF_OPEN_MAX: usize = 1024;
 
 /// errno values are musl's (`bits/errno.h`), since they become userland's `errno` unchanged. All
 /// but `EAGAIN` used to be FreeBSD's.
@@ -293,6 +300,29 @@ fn send_and_track(real_fd: u64, seq: u32, ack: u32, flags: u8, data: &[u8]) -> O
     Some(())
 }
 
+/// How many connections are mid-handshake: on `port`, or (`None`) in all.
+fn half_open_count(state: &TcpState, port: Option<u16>) -> usize {
+    state
+        .sockets
+        .values()
+        .filter(|s| {
+            matches!(s, TcpSocket::Connection(c)
+                if c.state == ConnState::SynReceived && port.is_none_or(|p| c.local_port == p))
+        })
+        .count()
+}
+
+/// Whether a connection is one nothing owns yet: it is mid-handshake, or finished it and is waiting
+/// in a listener's queue. No process has its id, so nothing will ever read an error left for it.
+fn is_unowned(state: &TcpState, real_fd: u64) -> bool {
+    state.listeners.values().any(|l| {
+        matches!(state.sockets.get(l), Some(TcpSocket::Listener(l)) if l.pending.contains(&real_fd))
+    }) || matches!(
+        state.sockets.get(&real_fd),
+        Some(TcpSocket::Connection(Connection { state: ConnState::SynReceived, .. }))
+    )
+}
+
 fn teardown(state: &mut TcpState, real_fd: u64) {
     if let Some(TcpSocket::Connection(conn)) = state.sockets.get(&real_fd) {
         let key = (conn.local_ip, conn.local_port, conn.remote_ip, conn.remote_port);
@@ -435,8 +465,11 @@ fn retransmit_or_give_up(real_fd: u64) {
     match outcome {
         None => {
             let mut state = STATE.lock();
+            let unowned = is_unowned(&state, real_fd);
             teardown(&mut state, real_fd);
-            state.errors.insert(real_fd, ETIMEDOUT);
+            if !unowned {
+                state.errors.insert(real_fd, ETIMEDOUT);
+            }
         }
         Some((Some(segment), local_ip, remote_ip)) => {
             let _ = ipv4::send_packet(local_ip, remote_ip, PROTO_TCP, &segment);
@@ -526,6 +559,14 @@ fn handle_new_syn(local_ip: Ipv4Addr, local_port: u16, remote_ip: Ipv4Addr, remo
     if backlog_full {
         return; // silently drop -- the peer's own SYN retransmission will retry later
     }
+    {
+        let state = STATE.lock();
+        if half_open_count(&state, Some(local_port)) >= HALF_OPEN_PER_LISTENER
+            || half_open_count(&state, None) >= HALF_OPEN_MAX
+        {
+            return; // a flood: the same drop
+        }
+    }
 
     let seq = isn(local_ip, local_port, remote_ip, remote_port);
     let conn_fd = crate::fs::fd::oxidebsd_alloc_fd();
@@ -569,8 +610,11 @@ fn handle_for_connection(real_fd: u64, seq: u32, ack: u32, flags: u8, data: &[u8
             state.sockets.get(&real_fd),
             Some(TcpSocket::Connection(Connection { state: ConnState::SynSent, .. }))
         );
+        let unowned = is_unowned(&state, real_fd);
         teardown(&mut state, real_fd);
-        state.errors.insert(real_fd, if refused { ECONNREFUSED } else { ECONNRESET });
+        if !unowned {
+            state.errors.insert(real_fd, if refused { ECONNREFUSED } else { ECONNRESET });
+        }
         return;
     }
 
@@ -790,8 +834,27 @@ impl Protocol for Tcp {
             }
             Some(_) => teardown(&mut state, so),
             None => {
+                // A listener going away takes its queue of finished, never-accepted connections
+                // with it (nothing owns them, and with nothing in flight no timer would end them),
+                // and resets each so the peer isn't left holding one.
+                let queued: Vec<u64> = match state.sockets.get(&so) {
+                    Some(TcpSocket::Listener(l)) => l.pending.iter().copied().collect(),
+                    _ => Vec::new(),
+                };
                 state.listeners.retain(|_, &mut v| v != so);
                 state.sockets.remove(&so);
+                let mut resets = Vec::new();
+                for fd in queued {
+                    if let Some(TcpSocket::Connection(c)) = state.sockets.get(&fd) {
+                        resets.push((c.local_ip, c.local_port, c.remote_ip, c.remote_port, c.send_next, c.recv_next));
+                    }
+                    teardown(&mut state, fd);
+                    state.errors.remove(&fd);
+                }
+                drop(state);
+                for (lip, lport, rip, rport, seq, ack) in resets {
+                    let _ = send_segment(lip, lport, rip, rport, seq, ack, FLAG_RST | FLAG_ACK, 0, &[]);
+                }
             }
         }
     }

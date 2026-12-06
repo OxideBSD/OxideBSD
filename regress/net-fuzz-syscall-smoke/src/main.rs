@@ -50,6 +50,9 @@ const STEP_PROBE: u64 = 4;
 const STEP_ARP_STALL: u64 = 5;
 const STEP_POLL: u64 = 6;
 const STEP_ARP_CACHE: u64 = 7;
+const STEP_HEAP: u64 = 8;
+const STEP_SYN_FLOOD: u64 = 9;
+const STEP_TICKS: u64 = 10;
 
 /// Rounds of fuzzing, and frames per round. Fixed seeds (`SEED_BASE + round`), so a run repeats
 /// exactly.
@@ -60,6 +63,16 @@ const SEED_BASE: u64 = 0x0DEC_0DED_F00D_0001;
 const MEMORY_SLACK_FRAMES: u64 = 64;
 /// The longest a reply to an unresolvable neighbour may take.
 const MAX_RX_MS: u64 = 250;
+/// SYNs in the flood probe, and how many KiB of kernel heap they may leave allocated.
+const SYN_FLOOD: u64 = 20_000;
+const SYN_FLOOD_MAX_KIB: u64 = 1024;
+/// Whether the flood's growth fails the test.
+const SYN_FLOOD_ENFORCED: bool = true;
+/// What the kernel heap may be larger by at the end, once stale state has timed out, in KiB.
+const HEAP_SLACK_KIB: u64 = 128;
+/// Ticks (100 per second) to let TCP's timers run before the final heap reading: a half-open
+/// connection retransmits five times, a second apart, and is gone.
+const SETTLE_TICKS: u64 = 900;
 
 #[inline(always)]
 unsafe fn syscall(number: u64, arg0: u64, arg1: u64, arg2: u64) -> Result<u64, u64> {
@@ -328,6 +341,23 @@ pub extern "C" fn _start() -> ! {
         Err(_) => fail(b"arp cache step"),
     }
 
+    // A SYN flood: 20,000 SYNs from as many sources. Each makes a half-open connection (the
+    // handshake not finished, so `accept` has nothing), and nothing may let an attacker's packets
+    // use up the kernel's memory.
+    let heap_before = step(STEP_HEAP, 0, 0, 0).unwrap_or(0);
+    let grew = step(STEP_SYN_FLOOD, SYN_FLOOD, 0, 0).unwrap_or(0);
+    write_bytes(b"net-fuzz: a flood of ");
+    write_num(SYN_FLOOD);
+    write_bytes(b" SYNs grew the kernel heap by ");
+    write_num(grew);
+    write_bytes(b" KiB\n");
+    if grew > SYN_FLOOD_MAX_KIB {
+        if SYN_FLOOD_ENFORCED {
+            fail(b"a SYN flood used up kernel memory");
+        }
+        write_bytes(b"net-fuzz:   (more than allowed; report-only until its fix)\n");
+    }
+
     let frames_before = step(STEP_STATS, 0, 0, 0).unwrap_or(0);
     let mut conn = establish(lst);
     for round in 0..ROUNDS {
@@ -406,6 +436,29 @@ pub extern "C" fn _start() -> ! {
     write_bytes(b"\n");
     if frames_after > frames_before + MEMORY_SLACK_FRAMES {
         fail(b"kernel memory grew across the run (frames in use above)");
+    }
+
+    // The heap's frames are mapped once, so frames in use can't show a leak in it: its own usage
+    // does, after TCP's timers have had their time (they only run outside a syscall: spin in
+    // ring 3 until the ticks have passed).
+    let start = step(STEP_TICKS, 0, 0, 0).unwrap_or(0);
+    while step(STEP_TICKS, 0, 0, 0).unwrap_or(0) < start + SETTLE_TICKS {
+        spin_loop();
+    }
+    for _ in 0..4 {
+        let _ = step(STEP_POLL, 0, 0, 0);
+    }
+    let heap_after = step(STEP_HEAP, 0, 0, 0).unwrap_or(0);
+    write_bytes(b"net-fuzz: kernel heap in use ");
+    write_num(heap_before);
+    write_bytes(b" KiB -> ");
+    write_num(heap_after);
+    write_bytes(b" KiB\n");
+    if heap_after > heap_before + HEAP_SLACK_KIB {
+        if SYN_FLOOD_ENFORCED {
+            fail(b"the kernel heap grew across the run (see above)");
+        }
+        write_bytes(b"net-fuzz:   (more than allowed; report-only until the flood's fix)\n");
     }
 
     // Still serving: a fresh listener takes a fresh connection from a clean handshake, and a UDP
