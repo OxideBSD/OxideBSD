@@ -36,6 +36,18 @@ pub(crate) const DEFAULT_TTL: u8 = 64;
 /// delivery).
 pub(super) const HEADER_LEN: usize = 20;
 
+/// The fragmentation word's "more fragments" flag and fragment offset (RFC 791).
+const FLAG_MORE_FRAGMENTS: u16 = 0x2000;
+const FRAGMENT_OFFSET_MASK: u16 = 0x1FFF;
+
+/// Whether `src` can be the source of a packet that came in over Ethernet: not 0.0.0.0, a
+/// broadcast, a multicast or reserved (class E) address, loopback's, or this host's own (anything
+/// it sends itself goes by `lo0`, so one from the wire is spoofed). RFC 1122 §3.2.1.3, and what BSD
+/// drops as a martian.
+fn is_valid_remote_source(src: Ipv4Addr) -> bool {
+    src != ifnet::ANY && src[0] < 224 && !ifnet::is_broadcast(src) && !ifnet::is_local(src)
+}
+
 /// Internet checksum (RFC 1071): ones'-complement sum of 16-bit words, carries folded back in,
 /// then complemented. Shared by the IPv4 header itself and, with no pseudo-header (unlike UDP/
 /// TCP), ICMP.
@@ -64,6 +76,14 @@ pub fn handle_packet(payload: &[u8], from: Interface) {
     if payload.len() < HEADER_LEN || payload[0] != VERSION_IHL {
         return;
     }
+    // A bad header checksum, or a fragment: this stack has no reassembly, so one taken for a whole
+    // datagram would let a single spoofed packet inject data mid-datagram. Dropped, as RFC 1122
+    // §3.2.1.2 requires of a bad checksum.
+    if checksum(&payload[..HEADER_LEN]) != 0
+        || u16::from_be_bytes([payload[6], payload[7]]) & (FLAG_MORE_FRAGMENTS | FRAGMENT_OFFSET_MASK) != 0
+    {
+        return;
+    }
     let total_length = u16::from_be_bytes([payload[2], payload[3]]) as usize;
     let protocol = payload[9];
     let src_ip: Ipv4Addr = payload[12..16].try_into().unwrap();
@@ -72,7 +92,7 @@ pub fn handle_packet(payload: &[u8], from: Interface) {
     let for_us = match from {
         Interface::Loopback => ifnet::is_local(dst_ip),
         Interface::Ethernet => {
-            !ifnet::is_loopback_net(src_ip)
+            is_valid_remote_source(src_ip)
                 && (ifnet::is_local(dst_ip)
                     || ifnet::is_broadcast(dst_ip)
                     || (!ifnet::ether_configured() && protocol == udp::PROTO_UDP && is_to_dhcp_client(payload)))

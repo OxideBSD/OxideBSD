@@ -231,15 +231,39 @@ pub extern "C" fn _start() -> ! {
         fail(b"init step");
     }
 
-    // The behaviours worth confirming, one injected packet each (the kernel half names them).
-    for probe in 1..=4u64 {
-        if step(STEP_PROBE, probe, 0, 0).is_err() {
+    // One injected packet each (`probe` in the kernel half), and whether it must reach the socket.
+    // A packet that must be dropped and isn't, is a failure -- except those marked report-only,
+    // whose fix is yet to come.
+    //                      id, what, delivered when right, enforced
+    let probes: [(u64, &[u8], bool, bool); 10] = [
+        (10, b"a clean datagram with the don't-fragment flag", true, true),
+        (1, b"a wrong IP header checksum", false, true),
+        (2, b"a non-first IP fragment", false, true),
+        (9, b"a first IP fragment (more follow)", false, true),
+        (3, b"a wrong UDP checksum", false, false),
+        (4, b"a broadcast source address", false, true),
+        (5, b"a multicast source address", false, true),
+        (6, b"source 0.0.0.0", false, true),
+        (7, b"our own address as the source", false, true),
+        (8, b"a reserved (class E) source address", false, true),
+    ];
+    for (id, what, wanted, enforced) in probes {
+        if step(STEP_PROBE, id, 0, 0).is_err() {
             fail(b"probe step");
         }
         let delivered = drain(udp[0]) > 0;
-        write_bytes(b"net-fuzz: probe ");
-        write_num(probe);
-        write_bytes(if delivered { b": DELIVERED to the socket\n" } else { b": dropped\n" });
+        write_bytes(b"net-fuzz: probe: ");
+        write_bytes(what);
+        write_bytes(if delivered { b": DELIVERED" } else { b": dropped" });
+        if delivered != wanted {
+            if enforced {
+                write_bytes(b" -- WRONG\n");
+                fail(b"a packet was handled wrongly (see above)");
+            }
+            write_bytes(b" (wrong; report-only until its fix)\n");
+        } else {
+            write_bytes(b"\n");
+        }
     }
     match step(STEP_ARP_STALL, 0, 0, 0) {
         Ok(ms) => {

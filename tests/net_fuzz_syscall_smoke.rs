@@ -814,6 +814,12 @@ fn probe(id: u64) -> i64 {
         2 => opts.flags_frag = 100, // a fragment that isn't the first (offset 800 bytes)
         3 => udp_sum = Sum::Wrong,  // a wrong UDP checksum
         4 => src_addr = [255, 255, 255, 255], // a broadcast source address
+        5 => src_addr = [224, 0, 0, 5],       // a multicast source
+        6 => src_addr = [0, 0, 0, 0],         // source 0.0.0.0
+        7 => src_addr = ipv4::GUEST_IP,       // our own address as the source (the "land" shape)
+        8 => src_addr = [240, 1, 2, 3],       // a reserved (class E) source
+        9 => opts.flags_frag = 0x2000,        // the first fragment: more fragments follow
+        10 => opts.flags_frag = 0x4000,       // don't-fragment set: what real traffic sends
         _ => return -1,
     }
     let l4 = udp_segment(src_addr, dst, 40000, UDP_PORTS[0], b"probe", udp_sum);
