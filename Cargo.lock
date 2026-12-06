@@ -363,6 +363,10 @@ name = "needs-syscall2-smoke"
 version = "0.1.0"
 
 [[package]]
+name = "net-fuzz-syscall-smoke"
+version = "0.1.0"
+
+[[package]]
 name = "ninja-syscall-smoke"
 version = "0.1.0"
 

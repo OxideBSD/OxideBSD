@@ -1,0 +1,370 @@
+//! The userland half of `tests/net_fuzz_syscall_smoke.rs`: real sockets for a fuzzed network
+//! stack to deliver to.
+//!
+//! The kernel half fills the NIC's receive queue with generated frames (random bytes, and valid
+//! ARP/ICMP/UDP/TCP packets mutated in every field, including segments aimed at a real established
+//! connection) and runs them through the stack. This process holds what those frames can reach: UDP
+//! sockets bound to `UDP_PORTS`, a TCP listener on `LISTEN_PORT`, and an accepted connection. Between
+//! fuzz rounds it drains and writes them with real `SYSCALL`s, so delivery, `accept`'s queue, `read`
+//! and `write` on connections in odd states, and teardown (`close` on whatever state the fuzz left a
+//! connection in) all run too. Everything the kernel half asks of it goes through one test-only
+//! syscall, `SYS_TEST_NET_FUZZ = 9996`, a step dispatcher (see the step constants).
+//!
+//! Constants shared with the kernel half (`UDP_PORTS`, `LISTEN_PORT`, the step numbers) must match
+//! `tests/net_fuzz_syscall_smoke.rs` exactly; there is no shared crate across this boundary.
+#![no_std]
+#![no_main]
+
+use core::arch::asm;
+use core::hint::spin_loop;
+use core::panic::PanicInfo;
+
+const SYS_READ: u64 = 3;
+const SYS_WRITE: u64 = 4;
+const SYS_CLOSE: u64 = 6;
+const SYS_SOCKET: u64 = 140;
+const SYS_BIND: u64 = 141;
+const SYS_LISTEN: u64 = 146;
+const SYS_ACCEPT: u64 = 147;
+const SYS_FCNTL: u64 = 151;
+/// Test-only; see this file's module doc comment.
+const SYS_TEST_NET_FUZZ: u64 = 9996;
+const SYS_TEST_EXIT: u64 = 9999;
+
+const STDOUT: u64 = 1;
+const AF_INET: u64 = 2;
+const SOCK_STREAM: u64 = 1;
+const SOCK_DGRAM: u64 = 2;
+const F_SETFL: u64 = 4;
+const O_NONBLOCK: u64 = 0o4000;
+
+const UDP_PORTS: [u16; 3] = [7100, 7101, 7102];
+const LISTEN_PORT: u16 = 7103;
+
+/// The steps of `SYS_TEST_NET_FUZZ`.
+const STEP_INIT: u64 = 0;
+const STEP_ESTABLISH: u64 = 1;
+const STEP_FUZZ: u64 = 2;
+const STEP_STATS: u64 = 3;
+const STEP_PROBE: u64 = 4;
+const STEP_ARP_STALL: u64 = 5;
+const STEP_POLL: u64 = 6;
+const STEP_ARP_CACHE: u64 = 7;
+
+/// Rounds of fuzzing, and frames per round. Fixed seeds (`SEED_BASE + round`), so a run repeats
+/// exactly.
+const ROUNDS: u64 = 6;
+const FRAMES_PER_ROUND: u64 = 20_000;
+const SEED_BASE: u64 = 0x0DEC_0DED_F00D_0001;
+/// What kernel frames in use may grow by across the whole run once every socket is closed.
+const MEMORY_SLACK_FRAMES: u64 = 64;
+
+#[inline(always)]
+unsafe fn syscall(number: u64, arg0: u64, arg1: u64, arg2: u64) -> Result<u64, u64> {
+    unsafe { syscall4(number, arg0, arg1, arg2, 0) }
+}
+
+#[inline(always)]
+unsafe fn syscall4(number: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, u64> {
+    let ret: u64;
+    let failed: u8;
+    unsafe {
+        asm!(
+            "syscall",
+            "setc {failed}",
+            inlateout("rax") number => ret,
+            in("rdi") arg0,
+            in("rsi") arg1,
+            in("rdx") arg2,
+            in("r10") arg3,
+            failed = out(reg_byte) failed,
+            lateout("rcx") _,
+            lateout("r11") _,
+        );
+    }
+    if failed != 0 { Err(ret) } else { Ok(ret) }
+}
+
+fn write_bytes(s: &[u8]) {
+    unsafe {
+        let _ = syscall(SYS_WRITE, STDOUT, s.as_ptr() as u64, s.len() as u64);
+    }
+}
+
+fn write_num(mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    write_bytes(&buf[i..]);
+}
+
+fn test_exit(pass: bool) -> ! {
+    unsafe {
+        let _ = syscall(SYS_TEST_EXIT, if pass { 0 } else { 1 }, 0, 0);
+    }
+    loop {
+        spin_loop();
+    }
+}
+
+fn fail(msg: &[u8]) -> ! {
+    write_bytes(b"net-fuzz-syscall-smoke: FAIL: ");
+    write_bytes(msg);
+    write_bytes(b"\n");
+    test_exit(false)
+}
+
+fn step(step: u64, a1: u64, a2: u64, a3: u64) -> Result<u64, u64> {
+    unsafe { syscall4(SYS_TEST_NET_FUZZ, step, a1, a2, a3) }
+}
+
+fn sockaddr(ip: [u8; 4], port: u16) -> [u8; 16] {
+    let mut buf = [0u8; 16];
+    buf[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+    buf[2..4].copy_from_slice(&port.to_be_bytes());
+    buf[4..8].copy_from_slice(&ip);
+    buf
+}
+
+fn nonblocking(fd: u64) {
+    unsafe {
+        let _ = syscall(SYS_FCNTL, fd, F_SETFL, O_NONBLOCK);
+    }
+}
+
+fn bound_socket(kind: u64, port: u16) -> u64 {
+    let fd = match unsafe { syscall(SYS_SOCKET, AF_INET, kind, 0) } {
+        Ok(fd) => fd,
+        Err(_) => fail(b"socket()"),
+    };
+    let addr = sockaddr([0, 0, 0, 0], port);
+    if unsafe { syscall4(SYS_BIND, fd, addr.as_ptr() as u64, 16, 0) }.is_err() {
+        fail(b"bind()");
+    }
+    nonblocking(fd);
+    fd
+}
+
+fn listener() -> u64 {
+    let fd = bound_socket(SOCK_STREAM, LISTEN_PORT);
+    if unsafe { syscall(SYS_LISTEN, fd, 8, 0) }.is_err() {
+        fail(b"listen()");
+    }
+    fd
+}
+
+fn accept(lst: u64) -> Option<u64> {
+    let mut addr = [0u8; 16];
+    let mut len: u32 = 16;
+    let fd = unsafe { syscall4(SYS_ACCEPT, lst, addr.as_mut_ptr() as u64, (&raw mut len) as u64, 0) }.ok()?;
+    // An accepted socket doesn't inherit O_NONBLOCK: without it, `drain` on an idle connection
+    // would block the test forever.
+    nonblocking(fd);
+    Some(fd)
+}
+
+/// How a `drain` ended.
+#[derive(PartialEq)]
+enum Ended {
+    /// Nothing more to read right now (`EAGAIN`): a live socket.
+    Idle,
+    /// End of stream (a TCP peer's FIN, or nothing at all): writing may be fatal (SIGPIPE).
+    Eof,
+    /// Any other error (a reset connection, ...): writing may be fatal too.
+    Error,
+}
+
+/// `EAGAIN` as musl numbers it.
+const EAGAIN: u64 = 11;
+
+/// Reads `fd` until it has nothing more (or ends): how many bytes came, and how it ended.
+fn drain_state(fd: u64) -> (u64, Ended) {
+    let mut total = 0;
+    let mut buf = [0u8; 2048];
+    for _ in 0..4096 {
+        match unsafe { syscall(SYS_READ, fd, buf.as_mut_ptr() as u64, buf.len() as u64) } {
+            Ok(0) => return (total, Ended::Eof),
+            Err(EAGAIN) => return (total, Ended::Idle),
+            Err(_) => return (total, Ended::Error),
+            Ok(n) => total += n,
+        }
+    }
+    (total, Ended::Idle)
+}
+
+fn drain(fd: u64) -> u64 {
+    drain_state(fd).0
+}
+
+fn close(fd: u64) {
+    unsafe {
+        let _ = syscall(SYS_CLOSE, fd, 0, 0);
+    }
+}
+
+/// Has the kernel half's synthetic peer open a fresh connection to the listener, and accepts it.
+fn establish(lst: u64) -> Option<u64> {
+    step(STEP_ESTABLISH, 0, 0, 0).ok()?;
+    for _ in 0..1000 {
+        if let Some(fd) = accept(lst) {
+            return Some(fd);
+        }
+        spin_loop();
+    }
+    None
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _start() -> ! {
+    let udp = UDP_PORTS.map(|port| bound_socket(SOCK_DGRAM, port));
+    let mut lst = listener();
+    if step(STEP_INIT, 0, 0, 0).is_err() {
+        fail(b"init step");
+    }
+
+    // The behaviours worth confirming, one injected packet each (the kernel half names them).
+    for probe in 1..=4u64 {
+        if step(STEP_PROBE, probe, 0, 0).is_err() {
+            fail(b"probe step");
+        }
+        let delivered = drain(udp[0]) > 0;
+        write_bytes(b"net-fuzz: probe ");
+        write_num(probe);
+        write_bytes(if delivered { b": DELIVERED to the socket\n" } else { b": dropped\n" });
+    }
+    match step(STEP_ARP_STALL, 0, 0, 0) {
+        Ok(ms) => {
+            write_bytes(b"net-fuzz: probe 5 (reply to an unresolvable neighbour, in syscall context): ");
+            write_num(ms);
+            write_bytes(b" ms\n");
+        }
+        Err(_) => fail(b"arp stall step"),
+    }
+
+    // The ARP cache: what a host on the LAN can make it believe (bit meanings: see the kernel half).
+    match step(STEP_ARP_CACHE, 0, 0, 0) {
+        Ok(bits) => {
+            let names: [&[u8]; 5] = [
+                b"an unsolicited ARP reply overwrote a resolved neighbour's MAC",
+                b"an ARP packet with opcode 65535 was learned",
+                b"an ARP packet claiming OUR OWN address was learned",
+                b"40 ARP requests from distinct senders evicted the gateway's entry",
+                b"the same flood evicted the peer's entry too",
+            ];
+            for (i, name) in names.iter().enumerate() {
+                write_bytes(b"net-fuzz: arp cache: ");
+                write_bytes(name);
+                write_bytes(if bits & (1 << i) != 0 { b": YES\n" } else { b": no\n" });
+            }
+        }
+        Err(_) => fail(b"arp cache step"),
+    }
+
+    let frames_before = step(STEP_STATS, 0, 0, 0).unwrap_or(0);
+    let mut conn = establish(lst);
+    for round in 0..ROUNDS {
+        if conn.is_none() {
+            conn = establish(lst);
+        }
+        write_bytes(b"net-fuzz: round ");
+        write_num(round);
+        write_bytes(b": fuzzing\n");
+        if step(STEP_FUZZ, SEED_BASE + round, FRAMES_PER_ROUND, 0).is_err() {
+            fail(b"fuzz step");
+        }
+        write_bytes(b"net-fuzz: round ");
+        write_num(round);
+        write_bytes(b": draining the sockets\n");
+        // Whatever the fuzz delivered, taken out; and the listener's queue emptied, each extra
+        // connection closed.
+        for fd in udp {
+            drain(fd);
+        }
+        while let Some(extra) = accept(lst) {
+            close(extra);
+        }
+        if let Some(fd) = conn {
+            let (_, ended) = drain_state(fd);
+            // Sending on a live connection the fuzz may have wedged: any answer is fine, a crash
+            // or a hang is not. Not on one that ended or was reset: a write there raises SIGPIPE,
+            // which would end this process (pid 1) without a word.
+            if ended == Ended::Idle {
+                write_bytes(b"net-fuzz:   writing on the connection\n");
+                let data = [b'x'; 100];
+                match unsafe { syscall(SYS_WRITE, fd, data.as_ptr() as u64, data.len() as u64) } {
+                    Ok(n) => {
+                        write_bytes(b"net-fuzz:   write accepted ");
+                        write_num(n);
+                        write_bytes(b" bytes\n");
+                    }
+                    Err(e) => {
+                        write_bytes(b"net-fuzz:   write failed, errno ");
+                        write_num(e);
+                        write_bytes(b"\n");
+                    }
+                }
+            } else {
+                write_bytes(b"net-fuzz:   the connection ended or was reset; not writing\n");
+            }
+            if round % 2 == 1 {
+                write_bytes(b"net-fuzz:   closing the connection\n");
+                close(fd);
+                conn = None;
+            }
+        }
+    }
+
+    // Everything closed: the stack should have given its memory back.
+    for fd in udp {
+        close(fd);
+    }
+    if let Some(fd) = conn {
+        close(fd);
+    }
+    while let Some(extra) = accept(lst) {
+        close(extra);
+    }
+    close(lst);
+    for _ in 0..4 {
+        let _ = step(STEP_POLL, 0, 0, 0);
+    }
+    let frames_after = step(STEP_STATS, 0, 0, 0).unwrap_or(0);
+    write_bytes(b"net-fuzz: kernel frames in use ");
+    write_num(frames_before);
+    write_bytes(b" -> ");
+    write_num(frames_after);
+    write_bytes(b"\n");
+    if frames_after > frames_before + MEMORY_SLACK_FRAMES {
+        fail(b"kernel memory grew across the run (frames in use above)");
+    }
+
+    // Still serving: a fresh listener takes a fresh connection from a clean handshake, and a UDP
+    // socket still receives.
+    lst = listener();
+    let Some(fd) = establish(lst) else {
+        fail(b"no clean TCP handshake after the fuzz");
+    };
+    close(fd);
+    close(lst);
+    let probe_socket = bound_socket(SOCK_DGRAM, UDP_PORTS[0]);
+    if step(STEP_PROBE, 0, 0, 0).is_err() || drain(probe_socket) == 0 {
+        fail(b"no UDP datagram delivered after the fuzz");
+    }
+    close(probe_socket);
+
+    write_bytes(b"net-fuzz-syscall-smoke: survived\n");
+    test_exit(true)
+}
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    write_bytes(b"net-fuzz-syscall-smoke: panic\n");
+    test_exit(false)
+}
