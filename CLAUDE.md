@@ -431,7 +431,7 @@ log `unrecognized syscall number N` and return `ENOSYS`.
 - **PIE binaries** (`lib/oxlibc`, `bin/*`, `build_pie_crate_at`) must have zero relocations
   (checked at build): `panic=immediate-abort`, `location-detail=none`, symbol addresses via
   `asm!("lea ...")`, no `core::fmt`, no tables of slices, no `-T` linker script.
-- **Clang/LLVM** (`external/apache2/llvm`, `llvmorg-23.1.2`, see its `VENDOR_NOTES.md`):
+- **Clang/LLVM** (`external/apache2/llvm`, `llvmorg-23.1.7`, see its `VENDOR_NOTES.md`):
   `Triple::OxideBSD` toolchain driver; lld's `-m elf_x86_64_oxidebsd` emulation (OxideBSD's
   program header types, `0x6f78xxxx`). `build.rs` rebuilds on `clang/lib/Driver` and `lld/ELF`. The on-target toolchain's configure-args stamp and musl
   `libc.a` mtime decide relinks.
