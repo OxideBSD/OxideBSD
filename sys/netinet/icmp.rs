@@ -64,6 +64,11 @@ pub fn handle_packet(ip_packet: &[u8], src_ip: Ipv4Addr, dst_ip: Ipv4Addr) {
         return;
     }
     let payload = &ip_packet[ipv4::HEADER_LEN..];
+    // The checksum covers the whole message; a wrong one is dropped, for the raw sockets too
+    // (RFC 1122 §3.2.2).
+    if ipv4::checksum(payload) != 0 {
+        return;
+    }
     if payload.len() >= HEADER_LEN {
         let icmp_type = payload[0];
         let identifier = u16::from_be_bytes([payload[4], payload[5]]);

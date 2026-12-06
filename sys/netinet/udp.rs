@@ -115,6 +115,12 @@ pub fn handle_packet(payload: &[u8], src_ip: Ipv4Addr, dst_ip: Ipv4Addr) {
     if length < HEADER_LEN || length > payload.len() {
         return;
     }
+    // A checksum of 0 means the sender computed none (legal over IPv4); any other must be right.
+    if u16::from_be_bytes([payload[6], payload[7]]) != 0
+        && !super::ipv4::transport_checksum_valid(src_ip, dst_ip, PROTO_UDP, &payload[..length])
+    {
+        return;
+    }
     let data = &payload[HEADER_LEN..length];
 
     let mut state = STATE.lock();

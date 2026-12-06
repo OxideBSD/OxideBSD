@@ -449,7 +449,9 @@ fn retransmit_or_give_up(real_fd: u64) {
 /// routes it to an existing connection, a listener (for a fresh SYN), or an RST (for anything
 /// else -- a segment to a closed port, matching real TCP).
 pub fn handle_packet(payload: &[u8], src_ip: Ipv4Addr, dst_ip: Ipv4Addr) {
-    if payload.len() < HEADER_LEN {
+    // A segment with a wrong checksum is discarded without a word (RFC 1122 §4.2.2.7): it would
+    // otherwise drive the state machine as well as a good one.
+    if payload.len() < HEADER_LEN || !ipv4::transport_checksum_valid(src_ip, dst_ip, PROTO_TCP, payload) {
         return;
     }
     let src_port = u16::from_be_bytes([payload[0], payload[1]]);

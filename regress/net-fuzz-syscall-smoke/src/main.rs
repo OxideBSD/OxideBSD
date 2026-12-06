@@ -232,15 +232,14 @@ pub extern "C" fn _start() -> ! {
     }
 
     // One injected packet each (`probe` in the kernel half), and whether it must reach the socket.
-    // A packet that must be dropped and isn't, is a failure -- except those marked report-only,
-    // whose fix is yet to come.
+    // A packet that must be dropped and isn't, is a failure -- except those marked report-only.
     //                      id, what, delivered when right, enforced
     let probes: [(u64, &[u8], bool, bool); 10] = [
         (10, b"a clean datagram with the don't-fragment flag", true, true),
         (1, b"a wrong IP header checksum", false, true),
         (2, b"a non-first IP fragment", false, true),
         (9, b"a first IP fragment (more follow)", false, true),
-        (3, b"a wrong UDP checksum", false, false),
+        (3, b"a wrong UDP checksum", false, true),
         (4, b"a broadcast source address", false, true),
         (5, b"a multicast source address", false, true),
         (6, b"source 0.0.0.0", false, true),
@@ -264,6 +263,27 @@ pub extern "C" fn _start() -> ! {
         } else {
             write_bytes(b"\n");
         }
+    }
+    // Probes that aren't about a socket: did the stack react (a connection made, a reply sent)?
+    let reactions: [(u64, &[u8], bool); 4] = [
+        (11, b"a TCP SYN with a good checksum (a connection is made)", true),
+        (12, b"a TCP SYN with a wrong checksum", false),
+        (13, b"an ICMP echo request with a good checksum (a reply is sent)", true),
+        (14, b"an ICMP echo request with a wrong checksum", false),
+    ];
+    for (id, what, wanted) in reactions {
+        let reacted = match step(STEP_PROBE, id, 0, 0) {
+            Ok(r) => r != 0,
+            Err(_) => fail(b"probe step"),
+        };
+        write_bytes(b"net-fuzz: probe: ");
+        write_bytes(what);
+        write_bytes(if reacted { b": the stack reacted" } else { b": ignored" });
+        if reacted != wanted {
+            write_bytes(b" -- WRONG\n");
+            fail(b"a packet was handled wrongly (see above)");
+        }
+        write_bytes(b"\n");
     }
     match step(STEP_ARP_STALL, 0, 0, 0) {
         Ok(ms) => {

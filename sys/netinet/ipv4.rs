@@ -40,6 +40,33 @@ pub(super) const HEADER_LEN: usize = 20;
 const FLAG_MORE_FRAGMENTS: u16 = 0x2000;
 const FRAGMENT_OFFSET_MASK: u16 = 0x1FFF;
 
+/// Whether a TCP or UDP segment's checksum is right (RFC 793, RFC 768): the ones'-complement sum of
+/// the pseudo-header (both addresses, the protocol, the segment's length) and the segment comes to
+/// all ones. No allocation: this runs on every received segment.
+pub(super) fn transport_checksum_valid(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, segment: &[u8]) -> bool {
+    fn add(mut sum: u32, data: &[u8]) -> u32 {
+        let (pairs, rest) = data.as_chunks::<2>();
+        for chunk in pairs {
+            sum += u16::from_be_bytes(*chunk) as u32;
+        }
+        if let [last] = rest {
+            sum += (*last as u32) << 8;
+        }
+        sum
+    }
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&src);
+    pseudo[4..8].copy_from_slice(&dst);
+    pseudo[9] = protocol;
+    pseudo[10..12].copy_from_slice(&(segment.len() as u16).to_be_bytes());
+    // At most 65535 bytes of segment: the sum can't overflow a u32.
+    let mut sum = add(add(0, &pseudo), segment);
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    sum as u16 == 0xFFFF
+}
+
 /// Whether `src` can be the source of a packet that came in over Ethernet: not 0.0.0.0, a
 /// broadcast, a multicast or reserved (class E) address, loopback's, or this host's own (anything
 /// it sends itself goes by `lo0`, so one from the wire is spoofed). RFC 1122 §3.2.1.3, and what BSD

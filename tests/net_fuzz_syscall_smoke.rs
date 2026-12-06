@@ -804,6 +804,29 @@ fn arp_cache_probe() -> i64 {
 /// UDP socket on `UDP_PORTS[0]`. 0 is the control: a clean datagram.
 fn probe(id: u64) -> i64 {
     seed_arp();
+    // 11-14 are not about the UDP socket: whether the stack reacted at all (1) or not (0).
+    // 11/12: a TCP SYN to the listener, from a fresh port, with a good/a wrong checksum: does a
+    // connection exist for it afterwards? 13/14: an ICMP echo request from a resolved neighbour,
+    // good/wrong checksum: was a reply transmitted?
+    if (11..=14).contains(&id) {
+        let sum = if id % 2 == 0 { Sum::Wrong } else { Sum::Valid };
+        let ip = if id <= 12 {
+            let port = 41000 + id as u16;
+            let syn = tcp_segment(PEER_IP, ipv4::GUEST_IP, port, LISTEN_PORT, 1000, 0, FLAG_SYN, 8192, &[], &[], sum);
+            ip_packet(PEER_IP, ipv4::GUEST_IP, 6, &syn, &IpOpts::default())
+        } else {
+            let echo = icmp_message(8, 0, [0, 9, 0, id as u8], b"probe", sum);
+            ip_packet(PEER_IP, ipv4::GUEST_IP, 1, &echo, &IpOpts::default())
+        };
+        let sent = TX_FRAMES.load(Ordering::Relaxed);
+        deliver(eth_frame(OUR_MAC, PEER_MAC, 0x0800, &ip));
+        let reacted = if id <= 12 {
+            tcp::debug_connection_for(LISTEN_PORT, PEER_IP, 41000 + id as u16).is_some()
+        } else {
+            TX_FRAMES.load(Ordering::Relaxed) > sent
+        };
+        return reacted as i64;
+    }
     let (src, dst) = (PEER_IP, ipv4::GUEST_IP);
     let mut opts = IpOpts::default();
     let mut udp_sum = Sum::Valid;
