@@ -29,6 +29,8 @@
 #![no_std]
 #![no_main]
 
+mod sweep;
+
 use core::arch::asm;
 use core::hint::spin_loop;
 use core::panic::PanicInfo;
@@ -1051,6 +1053,229 @@ fn directed_none_leak(_fds: (u64, u64, u64)) -> Option<&'static [u8]> {
     None
 }
 
+/// A `MAP_SHARED|MAP_ANON` page made before `fork` is the same memory in both processes: what the
+/// child writes, the parent reads. (The sweep's watchdog relies on it.)
+fn directed_shared_anon_fork(_fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    let base = SCRATCH_BASE + 0x80_0000;
+    let rw = PROT_READ | PROT_WRITE;
+    if unsafe { syscall4(SYS_MMAP, base, PAGE, rw | (MAP_FIXED | MAP_ANON | MAP_SHARED) << 8, 0xffff_ffff) } != Ok(base) {
+        return Some(b"could not map the shared page");
+    }
+    unsafe { write_volatile(base as *mut u8, 1) };
+    match unsafe { syscall(SYS_FORK, 0, 0, 0) } {
+        Ok(0) => {
+            unsafe { write_volatile(base as *mut u8, 2) };
+            exit(0)
+        }
+        Ok(pid) => {
+            let mut status: i32 = 0;
+            let _ = unsafe { syscall(SYS_WAIT4, pid, &mut status as *mut i32 as u64, 0) };
+            if unsafe { read_volatile(base as *const u8) } != 2 {
+                return Some(b"a write by the child to a shared anonymous page is not seen by the parent");
+            }
+        }
+        Err(_) => return Some(b"fork failed"),
+    }
+    None
+}
+
+/// Shared anonymous memory is freed when the last process using it is gone: many rounds of map,
+/// fork, write in the child, exit, unmap must not use up memory.
+fn directed_shared_anon_leak(_fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    let base = SCRATCH_BASE + 0x90_0000;
+    let rw = PROT_READ | PROT_WRITE;
+    let before = mem_free_kib();
+    for _ in 0..100 {
+        if unsafe { syscall4(SYS_MMAP, base, 64 * PAGE, rw | (MAP_FIXED | MAP_ANON | MAP_SHARED) << 8, 0xffff_ffff) } != Ok(base) {
+            return Some(b"could not map the shared pages");
+        }
+        for i in 0..64 {
+            unsafe { write_volatile((base + i * PAGE) as *mut u8, 1) };
+        }
+        match unsafe { syscall(SYS_FORK, 0, 0, 0) } {
+            Ok(0) => {
+                for i in 0..64 {
+                    unsafe { write_volatile((base + i * PAGE) as *mut u8, 2) };
+                }
+                exit(0)
+            }
+            Ok(pid) => {
+                let mut status: i32 = 0;
+                let _ = unsafe { syscall(SYS_WAIT4, pid, &mut status as *mut i32 as u64, 0) };
+            }
+            Err(_) => return Some(b"fork failed"),
+        }
+        let _ = unsafe { syscall(SYS_MUNMAP, base, 64 * PAGE, 0) };
+    }
+    let lost = before.saturating_sub(mem_free_kib());
+    if lost > 1024 {
+        write_bytes(b"lost ");
+        write_num(lost);
+        write_bytes(b" KiB; ");
+        return Some(b"shared anonymous memory was not freed");
+    }
+    None
+}
+
+/// A shared anonymous mapping made `PROT_NONE` and then writable is real memory, shared across
+/// fork like any other: a write by the child shows in the parent.
+fn directed_shared_anon_none(_fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    let base = SCRATCH_BASE + 0xa0_0000;
+    if unsafe { syscall4(SYS_MMAP, base, PAGE, (MAP_FIXED | MAP_ANON | MAP_SHARED) << 8, 0xffff_ffff) } != Ok(base) {
+        return Some(b"could not map the shared page");
+    }
+    if unsafe { syscall(SYS_MPROTECT, base, PAGE, PROT_READ | PROT_WRITE) }.is_err() {
+        return Some(b"mprotect failed");
+    }
+    unsafe { write_volatile(base as *mut u8, 1) };
+    match unsafe { syscall(SYS_FORK, 0, 0, 0) } {
+        Ok(0) => {
+            unsafe { write_volatile(base as *mut u8, 2) };
+            exit(0)
+        }
+        Ok(pid) => {
+            let mut status: i32 = 0;
+            let _ = unsafe { syscall(SYS_WAIT4, pid, &mut status as *mut i32 as u64, 0) };
+            if unsafe { read_volatile(base as *const u8) } != 2 {
+                return Some(b"a write by the child to a shared anonymous page is not seen by the parent");
+            }
+        }
+        Err(_) => return Some(b"fork failed"),
+    }
+    None
+}
+
+/// A range that starts in user space and runs across the non-canonical hole, or into the kernel half,
+/// is an error for every call that takes one, and never a panic: `munmap(user_addr,
+/// 0xffffc10000000000)` rebooted the machine (the page walk stepped across the hole).
+fn directed_straddling_ranges(_fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    let base = SCRATCH_BASE + 0xb0_0000;
+    let rw = PROT_READ | PROT_WRITE;
+    if unsafe { syscall4(SYS_MMAP, base, PAGE, rw | (MAP_FIXED | MAP_ANON | MAP_PRIVATE) << 8, 0xffff_ffff) } != Ok(base) {
+        return Some(b"could not map a page");
+    }
+    let lens: [u64; 6] = [
+        0xffff_c100_0000_0000,
+        0xffff_8000_0000_0000,
+        0x8000_0000_0000,
+        0x7fff_ffff_f000 - base + 2 * PAGE, // one page past the top of user space
+        u64::MAX - base + 1,
+        u64::MAX - PAGE,
+    ];
+    for len in lens {
+        for (name, nr, a2) in [
+            (&b"munmap"[..], SYS_MUNMAP, 0),
+            (b"mprotect", SYS_MPROTECT, rw),
+            (b"mlock", SYS_MLOCK, 0),
+            (b"munlock", SYS_MUNLOCK, 0),
+            (b"msync", SYS_MSYNC, 4),
+        ] {
+            if unsafe { syscall(nr, base, len, a2) }.is_ok() {
+                write_bytes(name);
+                write_bytes(b" succeeded on ");
+                write_hex(len);
+                write_bytes(b" bytes from a user address; ");
+                return Some(b"a range past the user range was accepted");
+            }
+        }
+    }
+    // The page is still there.
+    unsafe { write_volatile(base as *mut u8, 1) };
+    None
+}
+
+/// Files are sparse: making one longer, or writing far past its end, allocates nothing and takes no
+/// time (it used to fill every block in between in one uninterruptible system call: `ftruncate(fd,
+/// 1 << 46)` froze the machine for minutes); the hole reads as zeros, also through a mapping; a file
+/// made shorter and longer again shows zeros where it was cut, not what was there; and a size no file
+/// can have is `EFBIG`.
+fn directed_sparse_file(_fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    let fd = open(b"/tmp/syscall-fuzz-sparse.dat", O_RDWR | O_CREAT | O_TRUNC, 0o600).ok()?;
+    let page = [0x77u8; PAGE as usize];
+    for i in 0..3u64 {
+        if unsafe { syscall4(SYS_PWRITE, fd, page.as_ptr() as u64, PAGE, i * PAGE) }.is_err() {
+            return Some(b"could not write the file");
+        }
+    }
+    // Cut to 100 bytes, then made 3 pages long again: nothing of the old content past byte 100.
+    if unsafe { syscall(SYS_FTRUNCATE, fd, 100, 0) }.is_err() || unsafe { syscall(SYS_FTRUNCATE, fd, 3 * PAGE, 0) }.is_err() {
+        return Some(b"ftruncate failed");
+    }
+    let mut b = [0xffu8; 1];
+    for off in [100u64, 101, PAGE - 1, PAGE, 2 * PAGE + 7] {
+        let _ = unsafe { syscall4(SYS_PREAD, fd, b.as_mut_ptr() as u64, 1, off) };
+        if b[0] != 0 {
+            return Some(b"a file cut short and made longer again shows what was cut off");
+        }
+        b[0] = 0xff;
+    }
+    let _ = unsafe { syscall4(SYS_PREAD, fd, b.as_mut_ptr() as u64, 1, 99) };
+    if b[0] != 0x77 {
+        return Some(b"the part of the file kept by the cut changed");
+    }
+    // Made 3 GiB long: at once.
+    let start = sweep::now_ms();
+    if unsafe { syscall(SYS_FTRUNCATE, fd, 3 << 30, 0) }.is_err() {
+        return Some(b"ftruncate to 3 GiB failed");
+    }
+    // And a byte written 1 GiB in.
+    let one = [0x42u8; 1];
+    if unsafe { syscall4(SYS_PWRITE, fd, one.as_ptr() as u64, 1, 1 << 30) }.is_err() {
+        return Some(b"a write 1 GiB into the file failed");
+    }
+    if sweep::now_ms().saturating_sub(start) > 3000 {
+        return Some(b"making a file 3 GiB long took seconds: it is not sparse");
+    }
+    for (off, want) in [(0u64, 0x77u8), (1 << 20, 0), ((1 << 30) - 1, 0), (1 << 30, 0x42), ((2 << 30) + 5, 0)] {
+        b[0] = 0xaa;
+        let _ = unsafe { syscall4(SYS_PREAD, fd, b.as_mut_ptr() as u64, 1, off) };
+        if b[0] != want {
+            return Some(b"the file does not read back as written, with zeros in the hole");
+        }
+    }
+    // A hole, mapped and read.
+    let base = SCRATCH_BASE + 0xc0_0000;
+    let packed = (fd & 0xffff_ffff) | ((1u64 << 20) & 0xffff_ffff) << 32;
+    if unsafe { syscall4(SYS_MMAP, base, PAGE, PROT_READ | (MAP_FIXED | MAP_PRIVATE) << 8, packed) } != Ok(base) {
+        return Some(b"could not map a hole");
+    }
+    if unsafe { read_volatile(base as *const u8) } != 0 {
+        return Some(b"a mapped hole does not read as zeros");
+    }
+    // A length no file can have.
+    if unsafe { syscall(SYS_FTRUNCATE, fd, 1 << 46, 0) }.is_ok() {
+        return Some(b"ftruncate to 64 TiB succeeded");
+    }
+    close(fd);
+    None
+}
+
+/// `fallocate` (mode 0, as `posix_fallocate` calls it) allocates the range, extends a file that
+/// ends before it, and leaves what is there alone; any other mode is refused.
+fn directed_fallocate(_fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    const SYS_FALLOCATE: u64 = 474;
+    let fd = open(b"/tmp/syscall-fuzz-falloc.dat", O_RDWR | O_CREAT | O_TRUNC, 0o600).ok()?;
+    let page = [0x77u8; PAGE as usize];
+    let _ = unsafe { syscall4(SYS_PWRITE, fd, page.as_ptr() as u64, PAGE, PAGE) };
+    if unsafe { syscall4(SYS_FALLOCATE, fd, 1, 0, 3 * PAGE) }.is_ok() {
+        return Some(b"fallocate with a mode it does not support succeeded");
+    }
+    if unsafe { syscall4(SYS_FALLOCATE, fd, 0, 0, 4 * PAGE) }.is_err() {
+        return Some(b"fallocate failed");
+    }
+    let mut b = [0xffu8; 1];
+    // The file is 4 pages long now, and what was written is still there.
+    if unsafe { syscall4(SYS_PREAD, fd, b.as_mut_ptr() as u64, 1, 4 * PAGE - 1) } != Ok(1) || b[0] != 0 {
+        return Some(b"fallocate did not extend the file with zeros");
+    }
+    let _ = unsafe { syscall4(SYS_PREAD, fd, b.as_mut_ptr() as u64, 1, PAGE + 5) };
+    if b[0] != 0x77 {
+        return Some(b"fallocate changed data that was there");
+    }
+    close(fd);
+    None
+}
+
 /// Runs a directed test in a child (a fault in it is a result, not the end of the run) and reports it.
 fn directed(name: &[u8], known_bug: bool, test: fn((u64, u64, u64)) -> Option<&'static [u8]>, fds: (u64, u64, u64)) -> bool {
     write_bytes(b"syscall-fuzz-smoke: ");
@@ -1182,6 +1407,12 @@ pub extern "C" fn _start() -> ! {
     ok &= directed(b"a PROT_NONE shared file page made readable shows the file", false, |f| directed_none_file(true, false, f), fds);
     ok &= directed(b"a PROT_NONE private file page made writable keeps its writes to itself", false, |f| directed_none_file(false, true, f), fds);
     ok &= directed(b"a PROT_NONE shared file page made writable writes the file", false, |f| directed_none_file(true, true, f), fds);
+    ok &= directed(b"a MAP_SHARED|MAP_ANON page is shared across fork", false, directed_shared_anon_fork, fds);
+    ok &= directed(b"shared anonymous memory is freed with its last user", false, directed_shared_anon_leak, fds);
+    ok &= directed(b"a PROT_NONE shared anonymous page made writable is shared across fork", false, directed_shared_anon_none, fds);
+    ok &= directed(b"ranges that run past the user range fail cleanly in every memory call", false, directed_straddling_ranges, fds);
+    ok &= directed(b"files are sparse: growing is instant, holes read as zeros, cuts stay cut", false, directed_sparse_file, fds);
+    ok &= directed(b"fallocate allocates, extends, keeps data, and refuses other modes", false, directed_fallocate, fds);
     ok &= directed(b"a shared mapping of a whole file writes it at munmap", false, |f| directed_shared_write(false, f), fds);
     ok &= directed(b"a shared mapping of part of a file writes it at munmap", false, |f| directed_shared_write(true, f), fds);
     ok &= directed(b"a shared mapping at an offset writes only its pages (munmap)", false, |f| directed_shared_offset(0, f), fds);
@@ -1192,6 +1423,8 @@ pub extern "C" fn _start() -> ! {
     if !ok {
         fail(b"a directed memory test failed (above)");
     }
+
+    sweep::run(fds);
 
     // One round first, so the page cache and whatever else warms up has before the baseline.
     let mut free_before = 0;
