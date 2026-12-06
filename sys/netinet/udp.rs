@@ -24,7 +24,6 @@ const EADDRNOTAVAIL: i64 = 99;
 const EACCES: i64 = 13;
 
 const HEADER_LEN: usize = 8;
-const EPHEMERAL_PORT_START: u16 = 49152;
 /// Bounded so a socket nobody's reading from can't grow without limit -- same backpressure
 /// reasoning as `src/pipe.rs`'s own bounded buffer, except nothing here blocks an outrunning
 /// sender (UDP is unreliable by nature; a full queue just drops the newest datagram instead of
@@ -57,7 +56,6 @@ struct UdpState {
     /// local port -> owning socket's `real_fd`, so `handle_packet` can route an inbound datagram
     /// to the right socket's queue.
     ports: BTreeMap<u16, u64>,
-    next_ephemeral: u16,
 }
 
 impl UdpState {
@@ -65,26 +63,11 @@ impl UdpState {
         UdpState {
             sockets: BTreeMap::new(),
             ports: BTreeMap::new(),
-            next_ephemeral: EPHEMERAL_PORT_START,
         }
     }
 
     fn alloc_ephemeral_port(&mut self) -> Option<u16> {
-        let start = self.next_ephemeral;
-        loop {
-            let port = self.next_ephemeral;
-            self.next_ephemeral = if self.next_ephemeral == u16::MAX {
-                EPHEMERAL_PORT_START
-            } else {
-                self.next_ephemeral + 1
-            };
-            if !self.ports.contains_key(&port) {
-                return Some(port);
-            }
-            if self.next_ephemeral == start {
-                return None; // wrapped all the way around -- the ephemeral range is exhausted
-            }
-        }
+        super::alloc_ephemeral_port(|port| self.ports.contains_key(&port))
     }
 
     /// Returns the socket's bound local port, auto-assigning an ephemeral one on first use if it

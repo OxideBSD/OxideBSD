@@ -13,6 +13,30 @@ use ipv4::Ipv4Addr;
 /// `sizeof(struct sockaddr_in)`.
 pub(crate) const SOCKADDR_IN_LEN: usize = 16;
 
+/// The ephemeral port range (IANA's dynamic ports): 49152-65535.
+const EPHEMERAL_PORT_START: u16 = 49152;
+const EPHEMERAL_PORT_COUNT: u32 = 65536 - EPHEMERAL_PORT_START as u32;
+
+/// A port for a socket bound to port 0, chosen at random from the ephemeral range and not in use
+/// (`in_use`), by RFC 6056's simple randomised algorithm. What an off-path attacker has to guess
+/// to forge a DNS answer (musl's resolver sends from an ephemeral port, with a query id taken from
+/// the clock) or a TCP segment is this port, so a counter that hands out the next one in line gives
+/// that protection away. A crowded range falls back to a scan from a random start; `None` only when
+/// every port is taken.
+pub(crate) fn alloc_ephemeral_port(in_use: impl Fn(u16) -> bool) -> Option<u16> {
+    let pick = |r: u64| EPHEMERAL_PORT_START + (r % EPHEMERAL_PORT_COUNT as u64) as u16;
+    for _ in 0..32 {
+        let port = pick(crate::random::kernel_random_u64());
+        if !in_use(port) {
+            return Some(port);
+        }
+    }
+    let start = pick(crate::random::kernel_random_u64()) - EPHEMERAL_PORT_START;
+    (0..EPHEMERAL_PORT_COUNT)
+        .map(|i| EPHEMERAL_PORT_START + ((start as u32 + i) % EPHEMERAL_PORT_COUNT) as u16)
+        .find(|&port| !in_use(port))
+}
+
 /// The address and port of a `struct sockaddr_in` (family, port in network order, address);
 /// `None` if it's too short. The family isn't checked: callers never have checked it.
 pub(crate) fn parse_sockaddr_in(addr: &[u8]) -> Option<(Ipv4Addr, u16)> {

@@ -33,7 +33,6 @@ const FLAG_ACK: u8 = 0x10;
 const HEADER_LEN: usize = 20;
 const MSS: usize = 536;
 const MAX_RECV_BUF: usize = 65536;
-const EPHEMERAL_PORT_START: u16 = 49152;
 const RETRANSMIT_TICKS: u64 = 100; // ~1s at 100 Hz
 const MAX_RETRANSMITS: u32 = 5;
 const ACCEPT_BACKLOG_MIN: usize = 1;
@@ -131,7 +130,6 @@ struct TcpState {
     /// Why a connection was torn down under its socket (a refused or timed-out connect, a reset):
     /// reported once, by `SO_ERROR` or the next call on the socket.
     errors: BTreeMap<u64, i64>,
-    next_ephemeral: u16,
 }
 
 impl TcpState {
@@ -141,26 +139,23 @@ impl TcpState {
             listeners: BTreeMap::new(),
             connections: BTreeMap::new(),
             errors: BTreeMap::new(),
-            next_ephemeral: EPHEMERAL_PORT_START,
         }
     }
 
+    /// Whether a local port is spoken for: a listener's, or the local port of any socket (a bound
+    /// one, or a connection: two connections to one peer from the same random port would share a
+    /// four-tuple).
+    fn port_in_use(&self, port: u16) -> bool {
+        self.listeners.contains_key(&port)
+            || self.sockets.values().any(|s| match s {
+                TcpSocket::Unbound { local_port, .. } => *local_port == Some(port),
+                TcpSocket::Connection(c) => c.local_port == port,
+                TcpSocket::Listener(_) => false,
+            })
+    }
+
     fn alloc_ephemeral_port(&mut self) -> Option<u16> {
-        let start = self.next_ephemeral;
-        loop {
-            let port = self.next_ephemeral;
-            self.next_ephemeral = if self.next_ephemeral == u16::MAX {
-                EPHEMERAL_PORT_START
-            } else {
-                self.next_ephemeral + 1
-            };
-            if !self.listeners.contains_key(&port) {
-                return Some(port);
-            }
-            if self.next_ephemeral == start {
-                return None; // wrapped all the way around -- exhausted
-            }
-        }
+        super::alloc_ephemeral_port(|port| self.port_in_use(port))
     }
 }
 

@@ -27,6 +27,7 @@ const SYS_BIND: u64 = 141;
 const SYS_LISTEN: u64 = 146;
 const SYS_ACCEPT: u64 = 147;
 const SYS_FCNTL: u64 = 151;
+const SYS_GETSOCKNAME: u64 = 559;
 /// Test-only; see this file's module doc comment.
 const SYS_TEST_NET_FUZZ: u64 = 9996;
 const SYS_TEST_EXIT: u64 = 9999;
@@ -175,6 +176,43 @@ fn bound_socket(kind: u64, port: u16) -> u64 {
     }
     nonblocking(fd);
     fd
+}
+
+/// The port a socket is bound to (`getsockname`), 0 if that fails.
+fn local_port(fd: u64) -> u16 {
+    let mut addr = [0u8; 16];
+    let mut len: u32 = 16;
+    match unsafe { syscall(SYS_GETSOCKNAME, fd, addr.as_mut_ptr() as u64, (&raw mut len) as u64) } {
+        Ok(_) => u16::from_be_bytes([addr[2], addr[3]]),
+        Err(_) => 0,
+    }
+}
+
+/// Binds `n` sockets of `kind` to port 0 and says how many got the port after the previous one's,
+/// and whether any is outside the ephemeral range 49152-65535 or repeats one.
+fn ephemeral_ports(kind: u64, n: usize) -> (u64, bool) {
+    let mut ports = [0u16; 32];
+    let mut fds = [0u64; 32];
+    let n = n.min(32);
+    for i in 0..n {
+        fds[i] = bound_socket(kind, 0);
+        ports[i] = local_port(fds[i]);
+    }
+    let mut sequential = 0;
+    let mut bad = false;
+    for i in 0..n {
+        bad |= ports[i] < 49152;
+        for j in 0..i {
+            bad |= ports[i] == ports[j];
+        }
+        if i > 0 && ports[i] == ports[i - 1].wrapping_add(1) {
+            sequential += 1;
+        }
+    }
+    for fd in &fds[..n] {
+        close(*fd);
+    }
+    (sequential, bad)
 }
 
 fn listener() -> u64 {
@@ -362,6 +400,22 @@ pub extern "C" fn _start() -> ! {
         if !ok {
             fail(b"an odd segment on a connection was handled wrongly");
         }
+    }
+    // Ports the stack picks for a socket bound to port 0 are all an off-path attacker has to guess
+    // for a forged DNS answer or a blind TCP segment (musl's resolver sends from one, and its query
+    // id comes from the clock): they must be random, not the next in line.
+    for (kind, what) in [(SOCK_DGRAM, &b"UDP"[..]), (SOCK_STREAM, b"TCP")] {
+        let (sequential, bad) = ephemeral_ports(kind, 24);
+        write_bytes(b"net-fuzz: probe: 24 ephemeral ");
+        write_bytes(what);
+        write_bytes(b" ports: ");
+        write_num(sequential);
+        write_bytes(b" of 23 follow the one before");
+        if bad || sequential > 3 {
+            write_bytes(b" -- WRONG\n");
+            fail(b"ephemeral ports are predictable, repeated or out of range");
+        }
+        write_bytes(b"\n");
     }
     match step(STEP_ARP_STALL, 0, 0, 0) {
         Ok(ms) => {
