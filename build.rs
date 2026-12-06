@@ -2193,13 +2193,22 @@ fn build_llvm_host_toolchain() -> PathBuf {
     ] {
         println!("cargo:rerun-if-changed={}", llvm_root.join(dir).display());
     }
+    // An update of the vendored tree changes its version, whichever directories it touched: an
+    // update confined to `llvm/lib` once left the old compiler in place.
+    let llvm_version_file = llvm_root.join("cmake/Modules/LLVMVersion.cmake");
+    println!("cargo:rerun-if-changed={}", llvm_version_file.display());
 
     let build_rs_mtime = std::fs::metadata(Path::new(manifest_dir).join("build.rs"))
         .and_then(|m| m.modified())
         .unwrap_or(std::time::SystemTime::now());
     let freshness_floor = build_rs_mtime
         .max(latest_mtime(&llvm_root.join("clang/lib/Driver")))
-        .max(latest_mtime(&llvm_root.join("lld/ELF")));
+        .max(latest_mtime(&llvm_root.join("lld/ELF")))
+        .max(
+            std::fs::metadata(&llvm_version_file)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH),
+        );
     let already_fresh = [&clang_bin, &lld_bin].into_iter().all(|p| {
         std::fs::metadata(p)
             .and_then(|m| m.modified())
@@ -3443,11 +3452,14 @@ fn build_openssl(musl_sysroot: &Path) -> OpensslBuild {
 
     // The link flags musl-gcc adds (its specs) are part of the toolchain too: OpenSSL's make
     // wouldn't relink for a change in them.
+    // The source's own version is part of it as well: after an update, an old build directory's
+    // `make` reruns its own `configdata.pm -r` (without the `CC` set below) and fails.
     let stamp_contents = format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{}",
         CONFIGURE_ARGS.join(" "),
         std::fs::read_to_string(&target_conf).expect("reading secure/lib/libcrypto/oxidebsd.conf"),
-        std::fs::read_to_string(musl_sysroot.join("lib/musl-gcc.specs")).unwrap_or_default()
+        std::fs::read_to_string(musl_sysroot.join("lib/musl-gcc.specs")).unwrap_or_default(),
+        std::fs::read_to_string(src.join("VERSION.dat")).unwrap_or_default()
     );
     let stamp = build.join("oxidebsd-configure.stamp");
     if std::fs::read_to_string(&stamp).ok().as_deref() != Some(stamp_contents.as_str()) {
