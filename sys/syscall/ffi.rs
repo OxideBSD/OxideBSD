@@ -357,8 +357,9 @@ pub(crate) fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64, u64> {
 /// at a thread's TLS block during startup — real Linux uses `arch_prctl(ARCH_SET_FS, addr)`, real
 /// BSD uses `sysarch(AMD64_SET_FSBASE, &addr)`; this just takes the base address directly, no
 /// subcommand or indirection needed since it's the only operation this call will ever perform.
-/// Always succeeds: writing `IA32_FS_BASE` has no failure mode on this kernel (no permission check,
-/// no address validation — same known gap `sys_write`/`sys_read` already have for user pointers).
+/// `EINVAL` for a base outside the user range (`VM_MAXUSER`): a non-canonical one would panic the
+/// kernel at `VirtAddr::new`, and nothing but a user address is a thread-pointer a program can use
+/// (paging still keeps ring 3 off kernel pages, but a panic from one call is a denial of service).
 ///
 /// **Also records `base` into the calling process's own `Process::fs_base`**, not just the live
 /// MSR — `IA32_FS_BASE` is a single global register, not saved/restored per-process by
@@ -368,6 +369,9 @@ pub(crate) fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> Result<u64, u64> {
 /// ran. `scheduler`'s own `activate_and_prepare` restores this stored value into the MSR on every
 /// switch into a process — see `Process::fs_base`'s own doc comment for the real crash this fixed.
 pub(crate) fn sys_set_fs_base(base: u64) -> Result<u64, u64> {
+    if base >= crate::memory::usercopy::VM_MAXUSER {
+        return Err(EINVAL);
+    }
     x86_64::registers::model_specific::FsBase::write(VirtAddr::new(base));
     if let Some(me) = crate::process::table()
         .lock()
