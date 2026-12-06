@@ -70,6 +70,13 @@ const SYN_FLOOD: u64 = 20_000;
 const SYN_FLOOD_MAX_KIB: u64 = 1024;
 /// Whether the flood's growth fails the test.
 const SYN_FLOOD_ENFORCED: bool = true;
+/// A peer that never acknowledges: how much a program may write to its connection before the stack
+/// says no (KiB), and what the kernel heap may grow by meanwhile.
+const SEND_CHUNK: usize = 64 * 1024;
+const SEND_CHUNKS: usize = 256;
+const SEND_MAX_KIB: u64 = 512;
+const SEND_ENFORCED: bool = true;
+static SEND_DATA: [u8; SEND_CHUNK] = [0x55; SEND_CHUNK];
 /// What the kernel heap may be larger by at the end, once stale state has timed out, in KiB.
 const HEAP_SLACK_KIB: u64 = 128;
 /// Ticks (100 per second) to let TCP's timers run before the final heap reading: a half-open
@@ -502,6 +509,36 @@ pub extern "C" fn _start() -> ! {
     // Still serving: a fresh listener takes a fresh connection from a clean handshake, and a UDP
     // socket still receives.
     lst = listener();
+    let lst2 = lst;
+    // A peer that finishes the handshake and then never acknowledges anything: the stack must not
+    // buffer without limit for a program writing to it (a streaming server would).
+    if let Some(fd) = establish(lst2) {
+        let heap_a = step(STEP_HEAP, 0, 0, 0).unwrap_or(0);
+        let mut accepted: u64 = 0;
+        for _ in 0..SEND_CHUNKS {
+            match unsafe { syscall(SYS_WRITE, fd, SEND_DATA.as_ptr() as u64, SEND_CHUNK as u64) } {
+                Ok(n) => accepted += n,
+                Err(_) => break,
+            }
+        }
+        let heap_b = step(STEP_HEAP, 0, 0, 0).unwrap_or(0);
+        write_bytes(b"net-fuzz: writing to a connection whose peer never acknowledges took ");
+        write_num(accepted / 1024);
+        write_bytes(b" KiB (heap +");
+        write_num(heap_b.saturating_sub(heap_a));
+        write_bytes(b" KiB)\n");
+        if accepted / 1024 > SEND_MAX_KIB {
+            if SEND_ENFORCED {
+                fail(b"the send buffer has no limit");
+            }
+            write_bytes(b"net-fuzz:   (more than allowed; report-only until its fix)\n");
+        }
+        close(fd);
+    } else {
+        fail(b"no connection for the send-buffer probe");
+    }
+
+
     let Some(fd) = establish(lst) else {
         fail(b"no clean TCP handshake after the fuzz");
     };

@@ -821,8 +821,14 @@ pub fn debug_send_next(real_fd: u64) -> Option<u32> {
 }
 
 /// `poll`/`select` readiness, Linux-shaped.
+/// How many bytes a connection may hold waiting to be sent: its `SO_SNDBUF`.
+fn send_limit(so: u64) -> usize {
+    crate::kern::uipc_socket::options(so).map_or(crate::kern::uipc_socket::DEFAULT_BUF, |o| o.sndbuf)
+}
+
 fn readiness_of(so: u64) -> crate::fs::Readiness {
     let mut r = crate::fs::Readiness::default();
+    let limit = send_limit(so);
     let state = STATE.lock();
     match state.sockets.get(&so) {
         Some(TcpSocket::Connection(conn)) => {
@@ -831,7 +837,7 @@ fn readiness_of(so: u64) -> crate::fs::Readiness {
             r.readable = !conn.recv_buf.is_empty() || peer_finished;
             // Stop-and-wait: one segment in flight at a time.
             r.writable = matches!(conn.state, ConnState::Established | ConnState::CloseWait)
-                && conn.unacked_segment.is_none();
+                && conn.send_buf.len() < limit;
             r.hangup = matches!(conn.state, ConnState::LastAck | ConnState::Closed);
         }
         Some(TcpSocket::Listener(l)) => r.readable = !l.pending.is_empty(),
@@ -1028,7 +1034,8 @@ impl Protocol for Tcp {
     }
 
     fn send(&self, so: u64, data: &[u8], _to: Option<&[u8]>, _flags: i64) -> Result<usize, i64> {
-        {
+        let limit = send_limit(so);
+        let taken = {
             let mut state = STATE.lock();
             let conn = match state.sockets.get_mut(&so) {
                 Some(TcpSocket::Connection(conn)) => conn,
@@ -1043,10 +1050,19 @@ impl Protocol for Tcp {
                 // Our side has sent its FIN (`close` or `shutdown(SHUT_WR)`).
                 _ => return Err(EPIPE),
             }
-            conn.send_buf.extend(data);
-        }
+            // Only what fits in the send buffer (`SO_SNDBUF`) is taken: a peer that never
+            // acknowledges must not make a program that keeps writing use up the kernel's memory.
+            // The socket layer reports `EAGAIN` or waits for an ACK to make room.
+            let room = limit.saturating_sub(conn.send_buf.len());
+            if room == 0 && !data.is_empty() {
+                return Err(EAGAIN);
+            }
+            let take = data.len().min(room);
+            conn.send_buf.extend(&data[..take]);
+            take
+        };
         try_send(so);
-        Ok(data.len())
+        Ok(taken)
     }
 
     /// End-of-file (`n == 0`) only once the peer has really closed (a FIN), `EAGAIN` while the
