@@ -58,6 +58,8 @@ const FRAMES_PER_ROUND: u64 = 20_000;
 const SEED_BASE: u64 = 0x0DEC_0DED_F00D_0001;
 /// What kernel frames in use may grow by across the whole run once every socket is closed.
 const MEMORY_SLACK_FRAMES: u64 = 64;
+/// The longest a reply to an unresolvable neighbour may take.
+const MAX_RX_MS: u64 = 250;
 
 #[inline(always)]
 unsafe fn syscall(number: u64, arg0: u64, arg1: u64, arg2: u64) -> Result<u64, u64> {
@@ -244,6 +246,10 @@ pub extern "C" fn _start() -> ! {
             write_bytes(b"net-fuzz: probe 5 (reply to an unresolvable neighbour, in syscall context): ");
             write_num(ms);
             write_bytes(b" ms\n");
+            // Processing a received packet never waits for ARP: it was 5003 ms.
+            if ms >= MAX_RX_MS {
+                fail(b"a reply to an unresolvable neighbour stalled the receive path");
+            }
         }
         Err(_) => fail(b"arp stall step"),
     }
@@ -276,8 +282,10 @@ pub extern "C" fn _start() -> ! {
         write_bytes(b"net-fuzz: round ");
         write_num(round);
         write_bytes(b": fuzzing\n");
-        if step(STEP_FUZZ, SEED_BASE + round, FRAMES_PER_ROUND, 0).is_err() {
-            fail(b"fuzz step");
+        match step(STEP_FUZZ, SEED_BASE + round, FRAMES_PER_ROUND, 0) {
+            Ok(0) => {}
+            Ok(_) => fail(b"a received frame took too long to process (see SLOW FRAME above)"),
+            Err(_) => fail(b"fuzz step"),
         }
         write_bytes(b"net-fuzz: round ");
         write_num(round);

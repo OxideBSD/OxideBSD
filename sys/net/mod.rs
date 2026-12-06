@@ -18,6 +18,10 @@ pub mod nic;
 /// the NIC's receive ring, through the protocol stack. Never blocks. `softnet` runs it from
 /// interrupts; a socket call runs it too, so what it reads is current.
 pub fn poll() {
+    // Everything below runs "in the receive path": a reply it makes must never wait for ARP (see
+    // `in_rx`). Counted, since a send that waits calls `poll` from inside its wait.
+    RX_DEPTH.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let _in_rx = RxGuard;
     tcp::check_retransmits();
     // Looped packets first. Taking one can queue more (a TCP reply), so a pass takes a bounded
     // number and leaves the rest to the next.
@@ -40,13 +44,28 @@ pub fn poll() {
     }
 }
 
-/// Set while `softnet` runs: a packet it sends (a reply, a retransmission) doesn't wait for ARP
-/// (`ipv4::send_packet`), since interrupts are off.
+/// Set while `softnet` runs.
 static IN_SOFTNET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Whether `softnet` is running (`ipv4::send_packet` doesn't wait for ARP then).
-pub(crate) fn in_softnet() -> bool {
-    IN_SOFTNET.load(core::sync::atomic::Ordering::Relaxed)
+/// How many `poll` calls are running (they nest).
+static RX_DEPTH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Ends one level of `poll`'s `RX_DEPTH` however it returns.
+struct RxGuard;
+
+impl Drop for RxGuard {
+    fn drop(&mut self) {
+        RX_DEPTH.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether received packets are being processed, by `softnet` or by any `poll` (a socket call runs
+/// it too, so what it reads is current): a packet sent from there (a reply, a retransmission)
+/// doesn't wait for ARP (`ipv4::send_packet`). Interrupts are off in a syscall as in `softnet`, so a
+/// wait would freeze the machine, and what is being processed is an attacker's to choose: one
+/// packet from a spoofed neighbour nobody answers ARP for made each reply cost seconds.
+pub(crate) fn in_rx() -> bool {
+    IN_SOFTNET.load(core::sync::atomic::Ordering::Relaxed) || RX_DEPTH.load(core::sync::atomic::Ordering::Relaxed) > 0
 }
 
 /// The network's interrupt work (BSD's software interrupt `swi_net`): when the NIC has

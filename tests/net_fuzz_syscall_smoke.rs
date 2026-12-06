@@ -368,6 +368,13 @@ fn arp_packet(oper: u16, sender_mac: [u8; 6], sender_ip: Ip, target_mac: [u8; 6]
 
 /// Makes the stack know the peer's and the gateway's MAC again, so its replies to them never wait.
 /// (A fuzzed ARP packet may have changed or evicted them.)
+/// Hands the stack a frame the way the NIC does: on its receive queue, read by `net::poll` (which
+/// is what keeps a reply from waiting for ARP; calling `handle_frame` directly would bypass that).
+fn deliver(frame: Vec<u8>) {
+    FUZZ_RX.lock().push_back(frame);
+    oxidebsd::net::poll();
+}
+
 fn seed_arp() {
     ethernet::handle_frame(&eth_frame(OUR_MAC, PEER_MAC, 0x0806, &arp_packet(2, PEER_MAC, PEER_IP, OUR_MAC, ipv4::GUEST_IP)));
     ethernet::handle_frame(&eth_frame(OUR_MAC, GATEWAY_MAC, 0x0806, &arp_packet(2, GATEWAY_MAC, ipv4::GATEWAY_IP, OUR_MAC, ipv4::GUEST_IP)));
@@ -775,7 +782,7 @@ fn probe(id: u64) -> i64 {
     }
     let l4 = udp_segment(src_addr, dst, 40000, UDP_PORTS[0], b"probe", udp_sum);
     let ip = ip_packet(src_addr, dst, 17, &l4, &opts);
-    ethernet::handle_frame(&eth_frame(OUR_MAC, PEER_MAC, 0x0800, &ip));
+    deliver(eth_frame(OUR_MAC, PEER_MAC, 0x0800, &ip));
     0
 }
 
@@ -787,7 +794,7 @@ fn arp_stall() -> i64 {
     let l4 = icmp_message(8, 0, [0, 1, 0, 1], b"stall", Sum::Valid);
     let ip = ip_packet(src, ipv4::GUEST_IP, 1, &l4, &IpOpts::default());
     let started = tsc::now();
-    ethernet::handle_frame(&eth_frame(OUR_MAC, PEER_MAC, 0x0800, &ip));
+    deliver(eth_frame(OUR_MAC, PEER_MAC, 0x0800, &ip));
     ((tsc::now() - started) / tsc::ms_to_cycles(1).max(1)) as i64
 }
 

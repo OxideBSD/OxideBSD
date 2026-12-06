@@ -170,9 +170,10 @@ fn resolve_with_retry(ip: Ipv4Addr) -> Option<[u8; 6]> {
         return Some(mac);
     }
     arp::send_request(ip);
-    // From an interrupt (`net::softnet`) nothing waits: the packet is dropped, as a BSD stack
-    // drops what's queued on an unresolved entry; TCP retransmits it, by then resolved.
-    if crate::net::in_softnet() {
+    // Processing a received packet (`net::softnet`, or any `net::poll`, a socket call's too) nothing
+    // waits: the packet is dropped, as a BSD stack drops what's queued on an unresolved entry; TCP
+    // retransmits it, by then resolved. Only a packet a process itself sends waits below.
+    if crate::net::in_rx() {
         return None;
     }
     // Bounded by `crate::tsc`, not `crate::cpu::interrupts::ticks()`/an arbitrary spin count -- see
