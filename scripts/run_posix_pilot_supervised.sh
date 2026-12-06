@@ -143,8 +143,21 @@ while [ "$MAX_ITERATIONS" -eq 0 ] || [ "$iteration" -lt "$MAX_ITERATIONS" ]; do
     last_progress=$(date +%s)
     last_line_count=0
     stalled=0
+    # The stall clock starts when the test binary does, not when cargo does: a build (a few minutes
+    # when something the test depends on changed, as after another test run with other environment
+    # variables) prints no result lines, and was killed as a "wedge" -- the kill hit nothing and the
+    # run went on to pass, so the supervisor reported a stall on a run that had none.
+    started=0
     while kill -0 "$test_pid" 2>/dev/null; do
         sleep 5
+        if [ "$started" -eq 0 ]; then
+            if grep -aq 'Running tests/posix_conformance_smoke' "$log" 2>/dev/null; then
+                started=1
+                last_progress=$(date +%s)
+            else
+                continue
+            fi
+        fi
         line_count=$(grep -cE '^(PASS|FAIL|UNRESOLVED|UNSUPPORTED|UNTESTED|TIMEOUT|CRASH)(\([0-9]*\))?: ' "$log" 2>/dev/null || true)
         line_count=${line_count:-0}
         now=$(date +%s)
