@@ -254,21 +254,32 @@ pub extern "C" fn _start() -> ! {
         Err(_) => fail(b"arp stall step"),
     }
 
-    // The ARP cache: what a host on the LAN can make it believe (bit meanings: see the kernel half).
+    // The ARP cache: what a host on the wire must not be able to make it believe (bit meanings: see
+    // the kernel half). Every bit is a failure.
     match step(STEP_ARP_CACHE, 0, 0, 0) {
         Ok(bits) => {
-            let names: [&[u8]; 5] = [
-                b"an unsolicited ARP reply overwrote a resolved neighbour's MAC",
-                b"an ARP packet with opcode 65535 was learned",
+            let names: [&[u8]; 7] = [
+                b"an unsolicited ARP reply overwrote a confirmed neighbour's MAC",
+                b"an ARP packet with an invalid opcode was learned",
                 b"an ARP packet claiming OUR OWN address was learned",
-                b"40 ARP requests from distinct senders evicted the gateway's entry",
-                b"the same flood evicted the peer's entry too",
+                b"a flood of requests evicted the gateway's entry",
+                b"a flood of requests evicted a confirmed neighbour's entry",
+                b"an unsolicited ARP reply created an entry",
+                b"a malformed ARP sender was learned",
             ];
+            let mut failed = false;
             for (i, name) in names.iter().enumerate() {
-                write_bytes(b"net-fuzz: arp cache: ");
-                write_bytes(name);
-                write_bytes(if bits & (1 << i) != 0 { b": YES\n" } else { b": no\n" });
+                if bits & (1 << i) != 0 {
+                    write_bytes(b"net-fuzz: arp cache: ");
+                    write_bytes(name);
+                    write_bytes(b"\n");
+                    failed = true;
+                }
             }
+            if failed {
+                fail(b"the ARP cache accepted what it must not (see above)");
+            }
+            write_bytes(b"net-fuzz: arp cache: none of the seven attacks worked\n");
         }
         Err(_) => fail(b"arp cache step"),
     }

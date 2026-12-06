@@ -32,7 +32,7 @@ pub fn handle_frame(frame: &[u8]) {
     let payload = &frame[HEADER_LEN..];
 
     match ethertype {
-        ETHERTYPE_ARP => arp::handle_packet(payload),
+        ETHERTYPE_ARP => arp::handle_packet(payload, frame[6..12].try_into().unwrap()),
         ETHERTYPE_IPV4 => ipv4::handle_packet(payload, super::ifnet::Interface::Ethernet),
         _ => {}
     }

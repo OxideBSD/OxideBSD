@@ -376,8 +376,11 @@ fn deliver(frame: Vec<u8>) {
 }
 
 fn seed_arp() {
-    ethernet::handle_frame(&eth_frame(OUR_MAC, PEER_MAC, 0x0806, &arp_packet(2, PEER_MAC, PEER_IP, OUR_MAC, ipv4::GUEST_IP)));
-    ethernet::handle_frame(&eth_frame(OUR_MAC, GATEWAY_MAC, 0x0806, &arp_packet(2, GATEWAY_MAC, ipv4::GATEWAY_IP, OUR_MAC, ipv4::GUEST_IP)));
+    // As a send does: our request, then the owner's reply (an unsolicited reply creates no entry).
+    for (mac, ip) in [(PEER_MAC, PEER_IP), (GATEWAY_MAC, ipv4::GATEWAY_IP)] {
+        arp::send_request(ip);
+        ethernet::handle_frame(&eth_frame(OUR_MAC, mac, 0x0806, &arp_packet(2, mac, ip, OUR_MAC, ipv4::GUEST_IP)));
+    }
 }
 
 // -- the established connection the fuzz aims at ---------------------------------------------
@@ -722,36 +725,69 @@ fn fuzz(seed: u64, n: u64) -> i64 {
     slow as i64
 }
 
-/// What a host on the LAN can make the ARP cache believe: a bitmask, one bit per behaviour (the
-/// child prints their names).
+/// What a host on the wire can make the ARP cache believe: a bitmask, one bit per thing it should
+/// not be able to do (the child prints their names and fails if any is set):
+/// 0: overwrite a confirmed neighbour's MAC with an unsolicited reply; 1: be learned with an
+/// opcode that is neither request nor reply; 2: be learned claiming our own address; 3: evict the
+/// gateway; 4: evict a confirmed neighbour; 5: create an entry with an unsolicited reply;
+/// 6: be learned from a malformed sender (zero, broadcast or multicast MAC; zero, broadcast or
+/// off-subnet address; a MAC that isn't the frame's source).
 fn arp_cache_probe() -> i64 {
     let attacker = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
-    let arp_frame = |oper: u16, sender_ip: Ip, target_ip: Ip| eth_frame(OUR_MAC, attacker, 0x0806, &arp_packet(oper, attacker, sender_ip, [0; 6], target_ip));
+    let from = |eth_src: [u8; 6], oper: u16, sender_mac: [u8; 6], sender_ip: Ip, target_ip: Ip| {
+        eth_frame(OUR_MAC, eth_src, 0x0806, &arp_packet(oper, sender_mac, sender_ip, [0; 6], target_ip))
+    };
+    let atk = |oper: u16, sender_ip: Ip, target_ip: Ip| from(attacker, oper, attacker, sender_ip, target_ip);
     let mut bits = 0i64;
+
+    // 0: a confirmed neighbour, then an unsolicited reply naming its address.
     arp::forget_all();
     seed_arp();
-    // 1: an unsolicited reply naming the peer's address.
-    ethernet::handle_frame(&arp_frame(2, PEER_IP, ipv4::GUEST_IP));
+    ethernet::handle_frame(&atk(2, PEER_IP, ipv4::GUEST_IP));
     if arp::resolve(PEER_IP) == Some(attacker) {
         bits |= 1;
     }
-    // 2: an opcode that is neither request nor reply, from a new sender.
+    // 1: an opcode that is neither request nor reply, from a valid on-link sender.
     arp::forget_all();
-    ethernet::handle_frame(&arp_frame(65535, [10, 0, 2, 200], [10, 0, 2, 201]));
+    ethernet::handle_frame(&atk(65535, [10, 0, 2, 200], ipv4::GUEST_IP));
     if arp::resolve([10, 0, 2, 200]).is_some() {
         bits |= 2;
     }
-    // 3: a packet claiming our own address.
+    // 2: a request claiming our own address.
     arp::forget_all();
-    ethernet::handle_frame(&arp_frame(1, ipv4::GUEST_IP, [10, 0, 2, 201]));
+    ethernet::handle_frame(&atk(1, ipv4::GUEST_IP, ipv4::GUEST_IP));
     if arp::resolve(ipv4::GUEST_IP).is_some() {
         bits |= 4;
     }
-    // 4/5: 40 requests from distinct senders, after the peer and the gateway were learned.
+    // 5: an unsolicited reply from a host we know nothing about.
+    arp::forget_all();
+    ethernet::handle_frame(&atk(2, [10, 0, 2, 201], ipv4::GUEST_IP));
+    if arp::resolve([10, 0, 2, 201]).is_some() {
+        bits |= 32;
+    }
+    // 6: requests for us (which would be learned) from malformed senders.
+    arp::forget_all();
+    let bad: [(&str, Vec<u8>, Ip); 7] = [
+        ("zero MAC", from(attacker, 1, [0; 6], [10, 0, 2, 210], ipv4::GUEST_IP), [10, 0, 2, 210]),
+        ("broadcast MAC", from([0xFF; 6], 1, [0xFF; 6], [10, 0, 2, 211], ipv4::GUEST_IP), [10, 0, 2, 211]),
+        ("multicast MAC", from([0x01, 0x00, 0x5E, 1, 2, 3], 1, [0x01, 0x00, 0x5E, 1, 2, 3], [10, 0, 2, 212], ipv4::GUEST_IP), [10, 0, 2, 212]),
+        ("off-subnet sender", atk(1, [192, 0, 2, 9], ipv4::GUEST_IP), [192, 0, 2, 9]),
+        ("broadcast sender", atk(1, [10, 0, 2, 255], ipv4::GUEST_IP), [10, 0, 2, 255]),
+        ("zero sender", atk(1, [0, 0, 0, 0], ipv4::GUEST_IP), [0, 0, 0, 0]),
+        ("MAC that isn't the frame's source", from([0x02, 1, 2, 3, 4, 5], 1, attacker, [10, 0, 2, 213], ipv4::GUEST_IP), [10, 0, 2, 213]),
+    ];
+    for (what, frame, ip) in bad.iter() {
+        ethernet::handle_frame(frame);
+        if arp::resolve(*ip).is_some() {
+            serial_println!("net-fuzz: ARP learned a sender with a {}", what);
+            bits |= 64;
+        }
+    }
+    // 3/4: a gateway and a neighbour we asked for, then 80 requests for us from distinct valid hosts.
     arp::forget_all();
     seed_arp();
-    for i in 0..40u8 {
-        ethernet::handle_frame(&arp_frame(1, [10, 0, 2, 100 + i], [10, 0, 2, 250]));
+    for i in 0..80u8 {
+        ethernet::handle_frame(&atk(1, [10, 0, 2, 100 + i], ipv4::GUEST_IP));
     }
     if arp::resolve(ipv4::GATEWAY_IP).is_none() {
         bits |= 8;

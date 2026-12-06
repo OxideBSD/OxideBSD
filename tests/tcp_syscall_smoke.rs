@@ -97,7 +97,9 @@ impl NicDriver for NoopNic {
     }
 }
 
-fn build_arp_reply(
+/// The peer's ARP request for our address: how a real host reaches one, and how the stack learns
+/// it (an unsolicited reply creates no entry).
+fn build_arp_request(
     sender_mac: [u8; 6],
     sender_ip: [u8; 4],
     target_mac: [u8; 6],
@@ -113,7 +115,7 @@ fn build_arp_reply(
     arp[2..4].copy_from_slice(&0x0800u16.to_be_bytes()); // PTYPE IPv4
     arp[4] = 6;
     arp[5] = 4;
-    arp[6..8].copy_from_slice(&2u16.to_be_bytes()); // OPER reply
+    arp[6..8].copy_from_slice(&1u16.to_be_bytes()); // OPER request
     arp[8..14].copy_from_slice(&sender_mac);
     arp[14..18].copy_from_slice(&sender_ip);
     arp[18..24].copy_from_slice(&target_mac);
@@ -191,8 +193,8 @@ extern "C" fn test_tcp_step_handler(step: u64, _a1: u64, _a2: u64, _a3: u64) -> 
         0 => {
             // Synthetic peer opens a connection: ARP reply, then SYN, then read the connection's
             // own generated seq to build a valid final ACK -- completes the handshake in one call.
-            let arp_reply = build_arp_reply(PEER_MAC, PEER_IP, OUR_MAC, ipv4::GUEST_IP);
-            ethernet::handle_frame(&arp_reply);
+            let arp_request = build_arp_request(PEER_MAC, PEER_IP, OUR_MAC, ipv4::GUEST_IP);
+            ethernet::handle_frame(&arp_request);
 
             let (syn, syn_len) = build_tcp_frame(
                 OUR_MAC,
