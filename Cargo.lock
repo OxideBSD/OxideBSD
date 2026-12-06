@@ -620,6 +620,10 @@ name = "std-thread-net-signal-oxidebsd-syscall-smoke"
 version = "0.1.0"
 
 [[package]]
+name = "syscall-fuzz-smoke"
+version = "0.1.0"
+
+[[package]]
 name = "sysctl"
 version = "0.1.0"
 
