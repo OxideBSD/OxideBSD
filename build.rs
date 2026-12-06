@@ -5185,10 +5185,10 @@ fn build_multiboot2_boot_smoke_crate() -> PathBuf {
         .env_remove("CARGO_PKG_NAME")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         // Unlike a plain userland crate (which blanks RUSTFLAGS entirely), this crate links the
-        // real `oxidebsd` lib, which pulls in `chacha20` -- needs the same soft-backend cfg
+        // real `oxidebsd` lib, which pulls in `chacha20` and `sha2` -- needs the same soft-backend cfgs
         // `.cargo/config.toml`'s shared rustflags give the kernel/tests build (see that file's own
         // comment for why `chacha20`/SSE-disabled targets need it).
-        .env("RUSTFLAGS", "--cfg chacha20_backend=\"soft\"")
+        .env("RUSTFLAGS", "--cfg chacha20_backend=\"soft\" --cfg sha2_backend=\"soft\"")
         // Reentrancy guard -- see this function's own call site in `main()` for why this can't be
         // `CARGO_PRIMARY_PACKAGE`. Plain env inheritance carries this into the nested build's own
         // `oxidebsd` build-script invocation, which checks for it and skips recursing.

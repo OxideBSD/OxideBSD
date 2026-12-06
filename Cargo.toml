@@ -136,9 +136,11 @@ multiboot2 = []
 limine = "0.6"
 linked_list_allocator = { version = "0.10", default-features = false }
 pc-keyboard = "0.9"
-spin = "0.9"
+spin = "0.12"
 x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }
-sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
+# The software backend only, forced by `--cfg sha2_backend="soft"` (.cargo/config.toml): 0.11 has no
+# `force-soft` feature, and without the cfg its x86 SHA-NI/AVX2 paths need SSE, which this target lacks.
+sha2 = { version = "0.11", default-features = false }
 chacha20 = { version = "0.10", default-features = false, features = ["cipher"] }
 # oxfs's on-disk format: the partition type IDs (sys/drivers/part.rs).
 oxfs_format = { path = "lib/liboxfs" }
@@ -156,7 +158,7 @@ ruzstd = { version = "0.9", default-features = false }
 libcertstore = { path = "lib/libcertstore" }
 # The install step (build_install.rs): mtree(5) specifications and their file digests.
 mtree = { path = "lib/libmtree" }
-sha2 = "0.10"
+sha2 = "0.11"
 
 [[test]]
 name = "basic_boot"

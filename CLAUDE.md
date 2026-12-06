@@ -468,4 +468,5 @@ Polling xHCI + HID boot keyboard (Surface target has no PS/2). BARs are mapped e
 - `linked_list_allocator`: `default-features = false`, wrapped in local `Locked<T>` over `spin`.
 - `pc-keyboard` 0.9: `PS2Keyboard<L, S>`; `add_byte` then `process_keyevent` on one guard.
 - `pic8259`/`uart_16550` are deliberately not dependencies.
-- `sha2` (`force-soft`) and `chacha20` (`chacha20_backend="soft"`) must avoid SIMD backends.
+- `sha2` (`sha2_backend="soft"`) and `chacha20` (`chacha20_backend="soft"`) must avoid SIMD backends: the
+  cfgs are in `.cargo/config.toml`, `build.rs` and `scripts/run_multiboot2_kernel.sh`; a new nested kernel build needs both.

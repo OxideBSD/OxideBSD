@@ -1,7 +1,7 @@
 use core::fmt;
 use core::fmt::Write;
 
-use spin::{Lazy, Mutex};
+use spin::{LazyLock, Mutex};
 use x86_64::instructions::interrupts;
 use x86_64::instructions::port::Port;
 
@@ -99,7 +99,7 @@ impl fmt::Write for SerialPort {
     }
 }
 
-static SERIAL1: Lazy<Mutex<SerialPort>> = Lazy::new(|| {
+static SERIAL1: LazyLock<Mutex<SerialPort>> = LazyLock::new(|| {
     // SAFETY: 0x3F8 is the standard I/O base for COM1 on x86 PCs (and QEMU's default).
     let mut serial_port = unsafe { SerialPort::new(0x3F8) };
     serial_port.init();

@@ -17,7 +17,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use spin::{Lazy, Mutex};
+use spin::{LazyLock, Mutex};
 use x86_64::VirtAddr;
 
 use crate::memory::address_space::AddressSpace;
@@ -60,12 +60,12 @@ const KERNEL_STACK_SIZE_FLOOR: usize = 128 * 1024;
 const KERNEL_STACK_SIZE_CEILING: usize = 512 * 1024;
 
 /// Scales the per-process kernel stack size to `memory::usable_ram_bytes()`, clamped to
-/// `[KERNEL_STACK_SIZE_FLOOR, KERNEL_STACK_SIZE_CEILING]`. `spin::Lazy` (not a plain `const`)
+/// `[KERNEL_STACK_SIZE_FLOOR, KERNEL_STACK_SIZE_CEILING]`. `spin::LazyLock` (not a plain `const`)
 /// because the real value depends on the memory map read at boot; safe to compute lazily since
 /// every caller (`KernelStack::new`) only ever runs after `memory::BootInfoFrameAllocator::init`
 /// has already populated `usable_ram_bytes` (process creation happens well after boot's memory
 /// setup completes).
-static KERNEL_STACK_SIZE: Lazy<usize> = Lazy::new(|| {
+static KERNEL_STACK_SIZE: LazyLock<usize> = LazyLock::new(|| {
     let scaled = (memory::usable_ram_bytes() / 256) as usize; // 1/256th of usable RAM
     scaled.clamp(KERNEL_STACK_SIZE_FLOOR, KERNEL_STACK_SIZE_CEILING)
 });
@@ -98,7 +98,7 @@ const USER_STACK_PAGES_CEILING: u64 = 64;
 
 /// Scales the per-process user stack size the same way `kernel_stack_size` scales the kernel-side
 /// one, off the same `memory::usable_ram_bytes()` reading.
-static USER_STACK_PAGES: Lazy<u64> = Lazy::new(|| {
+static USER_STACK_PAGES: LazyLock<u64> = LazyLock::new(|| {
     let scaled = memory::usable_ram_bytes() / (256 * 4096); // 1/256th of usable RAM, in pages
     scaled.clamp(USER_STACK_PAGES_FLOOR, USER_STACK_PAGES_CEILING)
 });

@@ -34,9 +34,9 @@ runner = "scripts/qemu_runner.sh"
 # this target disables SSE/MMX entirely (see CLAUDE.md's custom-target-spec section), and without
 # this, `rustc`'s own vector-op legalization has nothing to lower those SIMD code paths to at all
 # (a real, not just theoretical, `rustc-LLVM ERROR: Do not know how to split the result of this
-# operator!` -- found bringing up src/random.rs's ChaCha20-backed /dev/urandom). `sha2`'s own
-# analogous flag (`force-soft`, see this crate's own Cargo.toml) is a real Cargo feature instead of
-# a raw `--cfg`, so it doesn't need duplicating here.
+# operator!` -- found bringing up src/random.rs's ChaCha20-backed /dev/urandom). `sha2` 0.11
+# needs the same for its x86 SHA-NI/AVX2 backends (`sha2_backend="soft"`; 0.10's `force-soft`
+# feature is gone).
 #
 # `link-arg=-Tx86_64-oxidebsd.ld`: the kernel's own linker script (Limine migration -- see
 # CLAUDE.md's boot section). Applies uniformly to the main kernel binary *and* every `tests/*.rs`
@@ -45,5 +45,6 @@ runner = "scripts/qemu_runner.sh"
 # mechanisms fighting over the same `-T` flag.
 rustflags = [
     "--cfg", "chacha20_backend=\"soft\"",
+    "--cfg", "sha2_backend=\"soft\"",
     "-C", "link-arg=-Tx86_64-oxidebsd.ld",
 ]

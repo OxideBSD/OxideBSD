@@ -1,6 +1,6 @@
 use core::fmt;
 
-use spin::{Lazy, Mutex};
+use spin::{LazyLock, Mutex};
 use x86_64::instructions::interrupts;
 use x86_64::instructions::port::Port;
 
@@ -1137,7 +1137,7 @@ const CP437_LOW: [char; 31] = [
 
 #[allow(clippy::deref_addrof)] // false positive: `&raw mut` + deref avoids a deny-by-default
 // direct `&mut` to a mutable static (edition 2024 `static_mut_refs`), see the field's own comment
-static WRITER: Lazy<Mutex<Writer>> = Lazy::new(|| {
+static WRITER: LazyLock<Mutex<Writer>> = LazyLock::new(|| {
     let (width, height) = real_grid_size();
     let writer = Writer {
         width,
@@ -1212,7 +1212,7 @@ pub const MAX_HEIGHT: usize = MAX_BUFFER_HEIGHT;
 
 /// This boot's real, active grid size -- see `real_grid_size`'s own doc comment for how it's
 /// derived. Functions, not `const`s, since (unlike the old fixed 80x25) this is now genuinely a
-/// runtime value; cheap to call repeatedly (`WRITER`'s `Lazy` only actually runs its init closure
+/// runtime value; cheap to call repeatedly (`WRITER`'s `LazyLock` only actually runs its init closure
 /// once, on first access, same as any other read of it).
 pub fn width() -> usize {
     interrupts::without_interrupts(|| WRITER.lock().width)

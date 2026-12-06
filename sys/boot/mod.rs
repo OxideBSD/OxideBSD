@@ -76,7 +76,7 @@ pub struct BootInfo {
 
 /// A second, simpler copy of the HHDM offset (also carried on `BootInfo` itself), set the same
 /// moment `read_boot_info` runs -- needed because `sys/console/vga.rs`'s `WRITER` is a
-/// `spin::Lazy`, initialized on its *first* access, which is the very first `serial_println!`/
+/// `spin::LazyLock`, initialized on its *first* access, which is the very first `serial_println!`/
 /// `serial_print!` call in `kernel_main` -- before `oxidebsd::init(boot_info)` (and thus before
 /// anything could plumb the real `BootInfo` value into `vga.rs` as a normal argument) ever runs.
 /// A plain `AtomicU64` (not another `static mut` dance) since this only ever needs a single

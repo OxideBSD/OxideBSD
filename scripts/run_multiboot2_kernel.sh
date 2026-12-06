@@ -54,7 +54,7 @@ echo "  a while)." >&2
 # `build_multiboot2_boot_smoke_crate` sets on its nested build for the same reason -- keep the
 # `chacha20` soft-backend cfg (still needed, this crate links the real `oxidebsd` lib) but drop the
 # `-T` entirely, leaving this crate's own build.rs as the *only* source of a linker script.
-RUSTFLAGS='--cfg chacha20_backend="soft"' \
+RUSTFLAGS='--cfg chacha20_backend="soft" --cfg sha2_backend="soft"' \
 cargo build \
     --manifest-path "$CRATE_DIR/Cargo.toml" \
     --target-dir "$TARGET_DIR"
