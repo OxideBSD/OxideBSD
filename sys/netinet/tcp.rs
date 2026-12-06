@@ -750,6 +750,28 @@ fn process_established(real_fd: u64, seq: u32, ack: u32, flags: u8, data: &[u8])
             return;
         };
 
+        // A SYN on a connection that exists is never a new connection (RFC 5961 section 4): it is
+        // answered with an ACK saying what we expect, which a peer that rebooted answers with the
+        // reset that clears our stale state, and one that did not simply ignores. An ACK for data
+        // we have not sent gets the same answer (RFC 793). Neither changes the connection.
+        let syn_on_live = flags & FLAG_SYN != 0;
+        let ack_unsent = flags & FLAG_ACK != 0 && (ack.wrapping_sub(conn.send_next) as i32) > 0;
+        if syn_on_live || ack_unsent {
+            let reply = (
+                conn.local_ip,
+                conn.local_port,
+                conn.remote_ip,
+                conn.remote_port,
+                conn.send_next,
+                conn.recv_next,
+                window_for(conn.recv_buf.len()),
+            );
+            drop(state);
+            let (li, lp, ri, rp, sn, rn, window) = reply;
+            let _ = send_segment(li, lp, ri, rp, sn, rn, FLAG_ACK, window, &[]);
+            return;
+        }
+
         if flags & FLAG_ACK != 0 && ack != conn.send_unacked && ack == conn.send_next {
             conn.send_unacked = conn.send_next;
             conn.unacked_segment = None;
@@ -768,10 +790,8 @@ fn process_established(real_fd: u64, seq: u32, ack: u32, flags: u8, data: &[u8])
             conn.recv_next = conn.recv_next.wrapping_add(take as u32);
         }
 
-        let mut fin_seen = false;
         if flags & FLAG_FIN != 0 && seq.wrapping_add(data.len() as u32) == conn.recv_next {
             conn.recv_next = conn.recv_next.wrapping_add(1);
-            fin_seen = true;
             conn.state = match conn.state {
                 ConnState::Established => ConnState::CloseWait,
                 ConnState::FinWait1 | ConnState::FinWait2 => ConnState::Closed,
@@ -779,7 +799,9 @@ fn process_established(real_fd: u64, seq: u32, ack: u32, flags: u8, data: &[u8])
             };
         }
 
-        let should_ack = !data.is_empty() || fin_seen;
+        // Data, or a FIN (one we just took, or one we already took and the peer sends again because
+        // our ACK was lost), is answered; the ACK says what we expect next either way.
+        let should_ack = !data.is_empty() || flags & FLAG_FIN != 0;
         (
             should_ack,
             conn.local_ip,

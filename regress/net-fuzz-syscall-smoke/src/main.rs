@@ -55,6 +55,7 @@ const STEP_SYN_FLOOD: u64 = 9;
 const STEP_TICKS: u64 = 10;
 const STEP_RST: u64 = 11;
 const STEP_STRAY: u64 = 12;
+const STEP_SYNC: u64 = 13;
 
 /// Rounds of fuzzing, and frames per round. Fixed seeds (`SEED_BASE + round`), so a run repeats
 /// exactly.
@@ -341,6 +342,25 @@ pub extern "C" fn _start() -> ! {
         write_bytes(if ok { b": the right reset\n" } else { b": the WRONG answer\n" });
         if !ok {
             fail(b"a segment to a closed port got the wrong reset");
+        }
+    }
+    // Odd segments on a live connection, each of which wants an ACK with what we expect next and
+    // leaves the connection alone.
+    let odd: [(u64, &[u8]); 3] = [
+        (0, b"a FIN we already took, repeated (its ACK was lost)"),
+        (1, b"a SYN on a connection that exists (a challenge ACK)"),
+        (2, b"an ACK for data we never sent"),
+    ];
+    for (kind, what) in odd {
+        let ok = match step(STEP_SYNC, kind, 0, 0) {
+            Ok(r) => r != 0,
+            Err(_) => fail(b"sync probe step"),
+        };
+        write_bytes(b"net-fuzz: probe: ");
+        write_bytes(what);
+        write_bytes(if ok { b": answered with the right ACK\n" } else { b": WRONG (no ACK, or the connection ended)\n" });
+        if !ok {
+            fail(b"an odd segment on a connection was handled wrongly");
         }
     }
     match step(STEP_ARP_STALL, 0, 0, 0) {

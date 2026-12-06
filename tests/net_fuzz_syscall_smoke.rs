@@ -58,6 +58,7 @@ const STEP_SYN_FLOOD: u64 = 9;
 const STEP_TICKS: u64 = 10;
 const STEP_RST: u64 = 11;
 const STEP_STRAY: u64 = 12;
+const STEP_SYNC: u64 = 13;
 const UDP_PORTS: [u16; 3] = [7100, 7101, 7102];
 const LISTEN_PORT: u16 = 7103;
 
@@ -923,6 +924,49 @@ fn stray_probe(kind: u64) -> i64 {
     ok as i64
 }
 
+/// What an established connection does with segments that are odd but could be real, each on a
+/// fresh connection: it must answer with an ACK carrying what it expects next (RFC 793, RFC 5961
+/// section 4), and the connection must stay. `kind` 0: a repeated FIN (one it already took); 1: a
+/// SYN on the same four-tuple; 2: an ACK for data we have not sent. Returns 1 if the answer was
+/// that ACK and the connection is still there.
+fn sync_probe(kind: u64) -> i64 {
+    seed_arp();
+    let saved = *CONN.lock();
+    if establish() != 0 {
+        return -1;
+    }
+    let c = CONN.lock().unwrap();
+    let send = |seq: u32, ack: u32, flags: u8| {
+        let seg = tcp_segment(PEER_IP, ipv4::GUEST_IP, c.peer_port, LISTEN_PORT, seq, ack, flags, 8192, &[], &[], Sum::Valid);
+        let ip = ip_packet(PEER_IP, ipv4::GUEST_IP, 6, &seg, &IpOpts::default());
+        deliver(eth_frame(OUR_MAC, PEER_MAC, 0x0800, &ip));
+    };
+    let our_seq = tcp::debug_send_next(c.fd).unwrap_or(0);
+    // The peer's first FIN, answered normally; then the situation under test.
+    let expect = match kind {
+        0 => {
+            send(c.peer_next, our_seq, FLAG_FIN | FLAG_ACK);
+            c.peer_next.wrapping_add(1)
+        }
+        1 => c.peer_next,
+        _ => c.peer_next,
+    };
+    LAST_TX.lock().clear();
+    match kind {
+        0 => send(c.peer_next, our_seq, FLAG_FIN | FLAG_ACK),
+        1 => send(c.peer_next.wrapping_add(1000), 0, FLAG_SYN),
+        _ => send(c.peer_next, our_seq.wrapping_add(5000), FLAG_ACK),
+    }
+    let alive = tcp::debug_connection_for(LISTEN_PORT, PEER_IP, c.peer_port).is_some();
+    let tx = LAST_TX.lock();
+    let acked = tx.len() >= 14 + 20 + 20 && tx[14 + 9] == 6 && {
+        let t = &tx[34..];
+        t[13] & FLAG_ACK != 0 && t[13] & FLAG_RST == 0 && u32::from_be_bytes([t[8], t[9], t[10], t[11]]) == expect
+    };
+    *CONN.lock() = saved;
+    (alive && acked) as i64
+}
+
 /// `n` SYNs to the listener from as many distinct sources: a SYN flood. How many KiB the kernel
 /// heap grew by (the stack should bound what a half-open connection can cost it).
 fn syn_flood(n: u64) -> i64 {
@@ -957,6 +1001,7 @@ extern "C" fn net_fuzz_handler(step: u64, a1: u64, a2: u64, _a3: u64) -> i64 {
         STEP_TICKS => oxidebsd::cpu::interrupts::ticks() as i64,
         STEP_RST => rst_probe(a1 as u32, a2 != 0),
         STEP_STRAY => stray_probe(a1),
+        STEP_SYNC => sync_probe(a1),
         STEP_POLL => {
             oxidebsd::net::poll();
             0
