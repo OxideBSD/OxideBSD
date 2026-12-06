@@ -1180,9 +1180,9 @@ pub(crate) fn content_read(content_id: u64, offset: u64, ptr: u64, len: u64) -> 
     crate::kern::vfs_vnops::content_read(content_id, offset, ptr, len)
 }
 
-/// Writes `len` bytes at the start of the file (a shared mapping's writeback).
-pub(crate) fn content_write(content_id: u64, ptr: u64, len: u64) -> i64 {
-    crate::kern::vfs_vnops::content_write(content_id, ptr, len)
+/// Writes `len` bytes at `offset` in the file (a shared mapping's writeback of its own pages).
+pub(crate) fn content_write(content_id: u64, offset: u64, ptr: u64, len: u64) -> i64 {
+    crate::kern::vfs_vnops::content_write(content_id, offset, ptr, len)
 }
 
 /// The file's size in bytes.

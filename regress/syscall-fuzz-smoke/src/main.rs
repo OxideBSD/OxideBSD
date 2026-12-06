@@ -958,6 +958,99 @@ fn directed_shared_write(partial: bool, fds: (u64, u64, u64)) -> Option<&'static
     None
 }
 
+/// One byte of the scratch file: the first byte of file page `page`.
+fn file_byte(fd: u64, page: u64) -> u8 {
+    let mut b = [0u8; 1];
+    let _ = unsafe { syscall4(SYS_PREAD, fd, b.as_mut_ptr() as u64, 1, page * PAGE) };
+    b[0]
+}
+
+/// After writes through a shared mapping of file pages 2-5, file pages 2 and 5 hold them and every
+/// other page of the file is as it was (the write must reach only the mapped pages, at the right
+/// offset). `how`: 0 `munmap`, 1 `msync` with the mapping still there, 2 the mapping left to exit.
+fn directed_shared_offset(how: u64, fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    fill_scratch(fds.0);
+    let base = SCRATCH_BASE + 0x50_0000;
+    let packed = (fds.0 & 0xffff_ffff) | (2 * PAGE) << 32;
+    let wire = (PROT_READ | PROT_WRITE) | (MAP_FIXED | MAP_SHARED) << 8;
+    let write = |addr: u64| -> bool {
+        if unsafe { syscall4(SYS_MMAP, addr, 4 * PAGE, wire, packed) } != Ok(addr) {
+            return false;
+        }
+        unsafe {
+            write_volatile(addr as *mut u8, 0x61);
+            write_volatile((addr + 3 * PAGE) as *mut u8, 0x62);
+        }
+        true
+    };
+    match how {
+        0 | 1 => {
+            if !write(base) {
+                return Some(b"could not map the file pages");
+            }
+            if how == 0 {
+                let _ = unsafe { syscall(SYS_MUNMAP, base, 4 * PAGE, 0) };
+            } else {
+                let _ = unsafe { syscall(SYS_MSYNC, base, 4 * PAGE, 4) };
+            }
+        }
+        _ => match unsafe { syscall(SYS_FORK, 0, 0, 0) } {
+            Ok(0) => exit(if write(base) { 0 } else { 3 }),
+            Ok(pid) => {
+                let mut status: i32 = 0;
+                let _ = unsafe { syscall(SYS_WAIT4, pid, &mut status as *mut i32 as u64, 0) };
+                if status != 0 {
+                    return Some(b"the writing child did not exit cleanly");
+                }
+            }
+            Err(_) => return Some(b"fork failed"),
+        },
+    }
+    let want = |page: u64| -> u8 {
+        match page {
+            2 => 0x61,
+            5 => 0x62,
+            p => 0xA0 + p as u8,
+        }
+    };
+    for page in 0..FILE_PAGES as u64 {
+        if file_byte(fds.0, page) != want(page) {
+            return Some(if (2..=5).contains(&page) {
+                b"a write through a shared mapping did not reach the file"
+            } else {
+                b"a shared mapping's writeback changed a page it does not map"
+            });
+        }
+    }
+    if how == 1 {
+        let _ = unsafe { syscall(SYS_MUNMAP, base, 4 * PAGE, 0) };
+    }
+    None
+}
+
+/// Mapping a file `PROT_NONE` and private, many times over, must not use up memory: nothing is
+/// mapped, so nothing may be kept.
+fn directed_none_leak(_fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    let (fd, base) = (_fds.0, SCRATCH_BASE + 0x60_0000);
+    fill_scratch(fd);
+    let before = mem_free_kib();
+    for _ in 0..200 {
+        let wire = (MAP_FIXED | MAP_PRIVATE) << 8;
+        if unsafe { syscall4(SYS_MMAP, base, FILE_PAGES as u64 * PAGE, wire, fd & 0xffff_ffff) } != Ok(base) {
+            return Some(b"could not map the file");
+        }
+        let _ = unsafe { syscall(SYS_MUNMAP, base, FILE_PAGES as u64 * PAGE, 0) };
+    }
+    let lost = before.saturating_sub(mem_free_kib());
+    if lost > 1024 {
+        write_bytes(b"lost ");
+        write_num(lost);
+        write_bytes(b" KiB; ");
+        return Some(b"PROT_NONE private file mappings kept memory");
+    }
+    None
+}
+
 /// Runs a directed test in a child (a fault in it is a result, not the end of the run) and reports it.
 fn directed(name: &[u8], known_bug: bool, test: fn((u64, u64, u64)) -> Option<&'static [u8]>, fds: (u64, u64, u64)) -> bool {
     write_bytes(b"syscall-fuzz-smoke: ");
@@ -1090,7 +1183,11 @@ pub extern "C" fn _start() -> ! {
     ok &= directed(b"a PROT_NONE private file page made writable keeps its writes to itself", false, |f| directed_none_file(false, true, f), fds);
     ok &= directed(b"a PROT_NONE shared file page made writable writes the file", false, |f| directed_none_file(true, true, f), fds);
     ok &= directed(b"a shared mapping of a whole file writes it at munmap", false, |f| directed_shared_write(false, f), fds);
-    ok &= directed(b"a shared mapping of part of a file writes it at munmap", true, |f| directed_shared_write(true, f), fds);
+    ok &= directed(b"a shared mapping of part of a file writes it at munmap", false, |f| directed_shared_write(true, f), fds);
+    ok &= directed(b"a shared mapping at an offset writes only its pages (munmap)", false, |f| directed_shared_offset(0, f), fds);
+    ok &= directed(b"the same at msync, the mapping still there", false, |f| directed_shared_offset(1, f), fds);
+    ok &= directed(b"the same when the writer exits with the mapping", false, |f| directed_shared_offset(2, f), fds);
+    ok &= directed(b"PROT_NONE private file mappings keep no memory", false, directed_none_leak, fds);
     ok &= directed(b"a read-only private file page made write-only takes a write", false, |f| directed_file_prot(PROT_READ, PROT_WRITE, f), fds);
     if !ok {
         fail(b"a directed memory test failed (above)");

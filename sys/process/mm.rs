@@ -1271,7 +1271,9 @@ fn do_mmap_file_backed(
     let demand = cache_entry.filter(|&id| {
         memory::pagecache::demand(id) && file_page + covered_pages <= 0xf_ffff
     });
-    let frames: Vec<PhysFrame<Size4KiB>> = if demand.is_some() {
+    // A private mapping nobody can touch (`PROT_NONE`) maps nothing, so it needs no frames: its
+    // pages are made at their first touch if `mprotect` grants access (`try_fill_file_region`).
+    let frames: Vec<PhysFrame<Size4KiB>> = if demand.is_some() || (private && !prot_accessible(prot)) {
         Vec::new()
     } else if let Some(id) = cache_entry {
         // The frame allocator only around each allocation: the reads can sleep on the disk
@@ -1541,44 +1543,39 @@ pub fn signal_for_user_fault(caller_pid: Pid, addr: u64) -> u64 {
 }
 
 /// Writes one region's current frame content back to its real underlying file via
-/// `crate::fs::fd::content_write`, keyed by `content_id` alone — real POSIX `MAP_SHARED`
+/// `crate::fs::fd::content_write`, keyed by `content_id` alone: real POSIX `MAP_SHARED`
 /// correctness (a plain `read()` of the file after `munmap`, through a *fresh* `open()`, should
 /// see what was written through the mapping), on top of what `MMAP_FILE_CACHE`'s own frame-sharing
-/// already gives other *live* mappings for free. A no-op for a read-only mapping. **Clamped to the
-/// real object's own current length, queried fresh (not cached from population time)** — real
-/// POSIX: "the system shall never write out any modified portions of the last page of an object
-/// which are beyond its end" (found live: `mmap/11-4.c`/`11-5.c` write a byte into the partial
-/// page past a half-page-sized object's own end and require it to *never* persist — an earlier
-/// version of this function wrote back the whole, page-rounded region unconditionally, silently
-/// failing exactly this check). **Known, accepted simplification**: if the real object has grown
-/// past what *this* region's own `npages` covers (a different fd resized it after this mapping was
-/// created), writeback only touches the first `npages * 4096` bytes and leaves the rest of the
-/// file's real content untouched by skipping entirely rather than risking a destructive partial
-/// overwrite — no real caller in this kernel's own call graph hits this. Idempotent (safe to call
-/// more than once, or on more than one still-live mapping of the same file) — oxfs's own write
-/// model always replaces a file's whole content in one shot (see `sys/modules/oxfs`'s `OpenFile::Write`
-/// doc comment), so a redundant write-back just re-commits the same bytes.
+/// already gives other *live* mappings for free. A no-op for a read-only mapping.
+///
+/// Writes only the file pages this region maps, at their own offset (`file_page * 4096`): a mapping
+/// of part of a file, or from an offset, writes back what it shows and leaves the rest of the file
+/// alone. (It used to write the whole file from offset 0 in one call, and so skipped every mapping
+/// that did not cover all of it from the start, losing every write through one.) **Clamped to the
+/// real object's own current length, queried fresh (not cached from population time)**: real
+/// POSIX, "the system shall never write out any modified portions of the last page of an object
+/// which are beyond its end" (`mmap/11-4.c`/`11-5.c`).
+///
+/// Known, accepted: it writes every page of the region, modified or not, from the shared frames, so
+/// a page another process changed with `write(2)` since the frame was filled is overwritten with
+/// the older content; per-page dirty tracking would fix that. Idempotent (safe to call more than
+/// once, or on more than one still-live mapping of the same file): the frames are the same.
 fn writeback_region(region: &MmapFileRegion, phys_offset: VirtAddr) {
     if !region.shared || !region.writable {
         return;
     }
     let current_size = crate::fs::fd::content_size(region.content_id).max(0) as u64;
-    let region_len = (region.file_page + region.npages) * 4096;
-    if current_size > region_len {
-        // See this function's own doc comment -- a partial-coverage writeback here would
-        // truncate/destroy real content past what this one mapping ever saw.
+    let start = region.file_page * 4096;
+    let end = ((region.file_page + region.npages) * 4096).min(current_size);
+    if end <= start {
         return;
     }
-    let write_len = current_size;
-    if write_len == 0 {
-        return;
-    }
-    // Stages a contiguous buffer from MMAP_FILE_CACHE's own frame list (indexed `0..npages`, not
-    // re-derived from `va_start`) -- this runs from `do_munmap`/exit cleanup, potentially after
-    // the page is already unmapped from the caller's own table, so the content has to come from
-    // the frame itself, not a fresh page-table walk; frames aren't guaranteed physically
-    // contiguous, so `content_write` needs one assembled buffer, not a per-frame call (which would
-    // also incorrectly re-replace the whole object's content on every single page).
+    let write_len = end - start;
+    // Stages a contiguous buffer from MMAP_FILE_CACHE's own frame list (indexed by absolute file
+    // page, not re-derived from `va_start`): this runs from `do_munmap`/exit cleanup, potentially
+    // after the page is already unmapped from the caller's own table, so the content has to come
+    // from the frame itself, not a fresh page-table walk; frames aren't guaranteed physically
+    // contiguous, so `content_write` needs one assembled buffer, not a per-frame call.
     let mut staging = alloc::vec![0u8; write_len as usize];
     {
         let cache = MMAP_FILE_CACHE.lock();
@@ -1586,12 +1583,12 @@ fn writeback_region(region: &MmapFileRegion, phys_offset: VirtAddr) {
             return;
         };
         for (i, chunk) in staging.chunks_mut(4096).enumerate() {
-            let Some(frame) = frames.get(i) else { break };
+            let Some(frame) = frames.get(region.file_page as usize + i) else { break };
             let frame_ptr = (phys_offset + frame.start_address().as_u64()).as_ptr::<u8>();
             unsafe { core::ptr::copy_nonoverlapping(frame_ptr, chunk.as_mut_ptr(), chunk.len()) };
         }
     }
-    crate::fs::fd::content_write(region.content_id, staging.as_ptr() as u64, write_len);
+    crate::fs::fd::content_write(region.content_id, start, staging.as_ptr() as u64, write_len);
 }
 
 /// `SYS_MUNMAP`'s real logic. Unmaps every page actually present in `[addr, addr + len)` from the

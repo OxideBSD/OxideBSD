@@ -412,10 +412,10 @@ pub(crate) fn content_read(content_id: u64, offset: u64, ptr: u64, len: u64) -> 
     vop_read(content_vp(content_id), &mut uio as *mut KUio as u64, 0, &cred).map_or(-1, |n| n as i64)
 }
 
-/// Writes `len` bytes from kernel memory at `ptr` at the start of the file (a shared mapping's
-/// writeback, which covers the whole file); the bytes written, or `-1`.
-pub(crate) fn content_write(content_id: u64, ptr: u64, len: u64) -> i64 {
-    let Some(mut uio) = kernel_uio(ptr, len, crate::kern::subr_uio::UioRw::Write, 0) else { return -1 };
+/// Writes `len` bytes from kernel memory at `ptr` at `offset` in the file (a shared mapping's
+/// writeback of its own pages); the bytes written, or `-1`.
+pub(crate) fn content_write(content_id: u64, offset: u64, ptr: u64, len: u64) -> i64 {
+    let Some(mut uio) = kernel_uio(ptr, len, crate::kern::subr_uio::UioRw::Write, offset) else { return -1 };
     let cred = current_ucred();
     vop_write(content_vp(content_id), &mut uio as *mut KUio as u64, 0, &cred).map_or(-1, |n| n as i64)
 }
