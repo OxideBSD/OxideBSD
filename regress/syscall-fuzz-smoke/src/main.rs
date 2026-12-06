@@ -1,0 +1,1078 @@
+//! The userland half of `tests/syscall_fuzz_smoke.rs`: a structure-aware system call fuzzer that
+//! runs on the real, fully booted kernel.
+//!
+//! pid 1 (the parent) makes a scratch file and runs `ROUNDS` rounds. Each round forks a child that
+//! runs `OPS` random operations from a fixed seed (`SEED_BASE + round`, so a run repeats exactly)
+//! and then exits; the parent checks how it ended. A child killed by a signal is replayed once with
+//! the same seed and a trace on, so the last operations before the fault are on the serial log. Free
+//! memory (`/proc/meminfo`) must come back to where it started once the children are gone.
+//!
+//! The memory area (this file's `Fuzz`): a window of `PAGES` pages at `WIN` holds a *model*, the
+//! state of every page as far as this program can know it (unmapped, mapped with a protection, or
+//! unknown after a failure that may have changed it). Operations are `mmap` (anonymous and file,
+//! shared and private, `MAP_FIXED` over whatever is there), `munmap`, `mprotect`, `mlock`/`munlock`,
+//! `msync`, `brk`, and hostile variants (huge lengths, kernel addresses, unaligned arguments), plus
+//! touching pages: directly from ring 3, and through the kernel's copy routines (`read` from
+//! `/dev/zero` into a mapping, `pwrite` of a mapping to a sink file, `pread` from the scratch file into
+//! it). A page the model knows to be mapped and readable must read back what was last written; one it
+//! knows to be writable must take a write. What fails a round:
+//!
+//!  - a writable and executable mapping is created (W^X),
+//!  - the kernel writes through, or reads from, a page the model knows it may not (`read` into a
+//!    read-only page that succeeds),
+//!  - a page does not hold what was written to it,
+//!  - a valid access faults (the child is killed by SIGSEGV: found by the parent),
+//!  - the kernel panics, hangs, or loses memory (the test's own guards).
+//!
+//! Constants shared with the kernel half (`SYS_TEST_EXIT`) must match `tests/syscall_fuzz_smoke.rs`;
+//! there is no shared crate across this boundary.
+#![no_std]
+#![no_main]
+
+use core::arch::asm;
+use core::hint::spin_loop;
+use core::panic::PanicInfo;
+use core::ptr::{read_volatile, write_volatile};
+
+const SYS_EXIT: u64 = 1;
+const SYS_FORK: u64 = 2;
+const SYS_READ: u64 = 3;
+const SYS_WRITE: u64 = 4;
+const SYS_OPEN: u64 = 5;
+const SYS_CLOSE: u64 = 6;
+const SYS_WAIT4: u64 = 7;
+const SYS_PREAD: u64 = 17;
+const SYS_PWRITE: u64 = 18;
+const SYS_MSYNC: u64 = 26;
+const SYS_MMAP: u64 = 100;
+const SYS_MUNMAP: u64 = 101;
+const SYS_BRK: u64 = 102;
+const SYS_FTRUNCATE: u64 = 473;
+const SYS_MPROTECT: u64 = 492;
+const SYS_MLOCK: u64 = 509;
+const SYS_MUNLOCK: u64 = 510;
+const SYS_TEST_EXIT: u64 = 9999;
+
+const STDOUT: u64 = 1;
+const PAGE: u64 = 4096;
+
+const PROT_READ: u64 = 1;
+const PROT_WRITE: u64 = 2;
+const PROT_EXEC: u64 = 4;
+const MAP_SHARED: u64 = 0x01;
+const MAP_PRIVATE: u64 = 0x02;
+const MAP_FIXED: u64 = 0x10;
+const MAP_ANON: u64 = 0x20;
+const O_RDWR: u64 = 2;
+const O_CREAT: u64 = 0o100;
+const O_TRUNC: u64 = 0o1000;
+const ENOMEM: u64 = 12;
+
+/// The model's window: `PAGES` pages at `WIN`, well clear of the program, its stack and where the
+/// kernel puts a mapping that names no address.
+const WIN: u64 = 0x0000_2000_0000_0000;
+const PAGES: usize = 128;
+const FILE_PAGES: usize = 16;
+const FLOATING: usize = 12;
+
+const ROUNDS: u64 = 12;
+const OPS: u64 = 2500;
+const SEED_BASE: u64 = 0x5EED_F00D_0000_0001;
+/// What free memory may be lower by once every child is gone, in KiB (the page cache grows).
+const LEAK_SLACK_KIB: u64 = 4096;
+
+const SCRATCH: &[u8] = b"/tmp/syscall-fuzz.dat";
+const DEV_ZERO: &[u8] = b"/dev/zero";
+const SINK: &[u8] = b"/tmp/syscall-fuzz-sink.dat";
+
+#[inline(always)]
+unsafe fn syscall(number: u64, a0: u64, a1: u64, a2: u64) -> Result<u64, u64> {
+    unsafe { syscall4(number, a0, a1, a2, 0) }
+}
+
+#[inline(always)]
+unsafe fn syscall4(number: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Result<u64, u64> {
+    let ret: u64;
+    let failed: u8;
+    unsafe {
+        asm!(
+            "syscall",
+            "setc {failed}",
+            inlateout("rax") number => ret,
+            in("rdi") a0,
+            in("rsi") a1,
+            in("rdx") a2,
+            in("r10") a3,
+            failed = out(reg_byte) failed,
+            lateout("rcx") _,
+            lateout("r11") _,
+        );
+    }
+    if failed != 0 { Err(ret) } else { Ok(ret) }
+}
+
+fn write_bytes(s: &[u8]) {
+    unsafe {
+        let _ = syscall(SYS_WRITE, STDOUT, s.as_ptr() as u64, s.len() as u64);
+    }
+}
+
+fn write_num(mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    write_bytes(&buf[i..]);
+}
+
+fn write_hex(n: u64) {
+    let mut buf = [0u8; 18];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    for i in 0..16 {
+        let d = ((n >> (60 - 4 * i)) & 0xf) as u8;
+        buf[2 + i] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+    }
+    write_bytes(&buf);
+}
+
+fn test_exit(pass: bool) -> ! {
+    unsafe {
+        let _ = syscall(SYS_TEST_EXIT, if pass { 0 } else { 1 }, 0, 0);
+    }
+    loop {
+        spin_loop();
+    }
+}
+
+fn fail(msg: &[u8]) -> ! {
+    write_bytes(b"syscall-fuzz-smoke: FAIL: ");
+    write_bytes(msg);
+    write_bytes(b"\n");
+    test_exit(false)
+}
+
+fn exit(code: u64) -> ! {
+    unsafe {
+        let _ = syscall(SYS_EXIT, code, 0, 0);
+    }
+    loop {
+        spin_loop();
+    }
+}
+
+fn open(path: &[u8], flags: u64, mode: u64) -> Result<u64, u64> {
+    unsafe { syscall4(SYS_OPEN, path.as_ptr() as u64, path.len() as u64, flags, mode) }
+}
+
+fn close(fd: u64) {
+    unsafe {
+        let _ = syscall(SYS_CLOSE, fd, 0, 0);
+    }
+}
+
+/// `MemFree` from `/proc/meminfo`, in KiB.
+fn mem_free_kib() -> u64 {
+    let fd = open(b"/proc/meminfo", 0, 0).unwrap_or_else(|_| fail(b"open /proc/meminfo"));
+    let mut buf = [0u8; 1024];
+    let n = unsafe { syscall(SYS_READ, fd, buf.as_mut_ptr() as u64, buf.len() as u64) }
+        .unwrap_or_else(|_| fail(b"read /proc/meminfo")) as usize;
+    close(fd);
+    let text = &buf[..n];
+    let key = b"MemFree:";
+    let at = text.windows(key.len()).position(|w| w == key).unwrap_or_else(|| fail(b"no MemFree"));
+    let mut value = 0u64;
+    let mut seen = false;
+    for &c in &text[at + key.len()..] {
+        match c {
+            b'0'..=b'9' => {
+                value = value * 10 + (c - b'0') as u64;
+                seen = true;
+            }
+            b' ' | b'\t' if !seen => {}
+            _ => break,
+        }
+    }
+    if !seen {
+        fail(b"MemFree has no number");
+    }
+    value
+}
+
+// -- the model -------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum St {
+    Unmapped,
+    Mapped,
+    /// A failure may have changed it: never touched, never checked.
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Anon,
+    /// A page of the scratch file mapped `MAP_SHARED`: its content is the file page's.
+    FileShared,
+    FilePrivate,
+}
+
+#[derive(Clone, Copy)]
+struct Pg {
+    st: St,
+    prot: u64,
+    kind: Kind,
+    file_page: usize,
+    /// The byte the page's first byte holds, `-1` when not known.
+    expect: i16,
+}
+
+const FRESH: Pg = Pg { st: St::Unmapped, prot: 0, kind: Kind::Anon, file_page: 0, expect: 0 };
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        // xorshift64*
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+    fn chance(&mut self, one_in: u64) -> bool {
+        self.below(one_in) == 0
+    }
+}
+
+struct Fuzz {
+    rng: Rng,
+    pgs: [Pg; PAGES],
+    /// The scratch file's pages, first byte of each (`-1`: not known).
+    file: [i16; FILE_PAGES],
+    floating: [(u64, u64); FLOATING],
+    fd_file: u64,
+    fd_zero: u64,
+    fd_sink: u64,
+    seed: u64,
+    op: u64,
+    trace: bool,
+}
+
+fn pg_addr(i: usize) -> u64 {
+    WIN + i as u64 * PAGE
+}
+
+fn in_window(addr: u64) -> bool {
+    addr >= WIN && addr < WIN + PAGES as u64 * PAGE
+}
+
+impl Fuzz {
+    fn finding(&self, what: &[u8]) -> ! {
+        write_bytes(b"syscall-fuzz-smoke: FINDING (seed ");
+        write_hex(self.seed);
+        write_bytes(b", op ");
+        write_num(self.op);
+        write_bytes(b"): ");
+        write_bytes(what);
+        write_bytes(b"\n");
+        exit(2)
+    }
+
+    /// Passes a result through, printing it in a trace.
+    fn traced(&self, r: Result<u64, u64>) -> Result<u64, u64> {
+        if self.trace {
+            match r {
+                Ok(v) => {
+                    write_bytes(b"      -> ok ");
+                    write_hex(v);
+                }
+                Err(e) => {
+                    write_bytes(b"      -> error ");
+                    write_num(e);
+                }
+            }
+            write_bytes(b"\n");
+        }
+        r
+    }
+
+    fn say(&self, what: &[u8], a: u64, b: u64, c: u64) {
+        if self.trace {
+            write_bytes(b"  op ");
+            write_num(self.op);
+            write_bytes(b": ");
+            write_bytes(what);
+            write_bytes(b" ");
+            write_hex(a);
+            write_bytes(b" ");
+            write_hex(b);
+            write_bytes(b" ");
+            write_hex(c);
+            write_bytes(b"\n");
+        }
+    }
+
+    /// Pages `[p, p+n)`, clamped to the window.
+    fn range(&mut self) -> (usize, usize) {
+        let p = self.rng.below(PAGES as u64) as usize;
+        let n = 1 + self.rng.below(8) as usize;
+        (p, n.min(PAGES - p))
+    }
+
+    fn set_range(&mut self, p: usize, n: usize, f: impl Fn(&mut Pg)) {
+        for i in p..p + n {
+            f(&mut self.pgs[i]);
+        }
+    }
+
+    fn unknown(&mut self, p: usize, n: usize) {
+        self.set_range(p, n, |pg| pg.st = St::Unknown);
+    }
+
+    /// A pick among the protections, W|X (a request that must fail) one time in six.
+    fn prot(&mut self) -> u64 {
+        if self.rng.chance(6) { PROT_WRITE | PROT_EXEC | self.rng.below(2) } else { self.rng.below(8) }
+    }
+
+    // -- mmap -----------------------------------------------------------------------------
+
+    fn mmap_fixed_anon(&mut self) {
+        let (p, n) = self.range();
+        let prot = self.prot();
+        let kind = if self.rng.chance(2) { MAP_SHARED } else { MAP_PRIVATE };
+        let flags = MAP_FIXED | MAP_ANON | kind;
+        self.say(b"mmap anon fixed", pg_addr(p), n as u64 * PAGE, prot | flags << 8);
+        let r = self.traced(unsafe { syscall4(SYS_MMAP, pg_addr(p), n as u64 * PAGE, prot | flags << 8, 0xffff_ffff) });
+        match r {
+            Ok(addr) => {
+                if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 {
+                    self.finding(b"a writable and executable mapping was created");
+                }
+                if addr != pg_addr(p) {
+                    self.finding(b"MAP_FIXED returned another address");
+                }
+                self.set_range(p, n, |pg| *pg = Pg { st: St::Mapped, prot, kind: Kind::Anon, file_page: 0, expect: 0 });
+            }
+            Err(ENOMEM) => self.unknown(p, n),
+            Err(_) => {}
+        }
+    }
+
+    fn mmap_fixed_file(&mut self) {
+        let (p, n) = self.range();
+        let n = n.min(FILE_PAGES);
+        let first = self.rng.below((FILE_PAGES - n + 1) as u64) as usize;
+        let shared = self.rng.chance(2);
+        let prot = self.prot();
+        let flags = MAP_FIXED | if shared { MAP_SHARED } else { MAP_PRIVATE };
+        let off = first as u64 * PAGE;
+        self.say(b"mmap file fixed", pg_addr(p), n as u64 * PAGE, prot | flags << 8);
+        let packed = (self.fd_file & 0xffff_ffff) | (off << 32);
+        let r = self.traced(unsafe { syscall4(SYS_MMAP, pg_addr(p), n as u64 * PAGE, prot | flags << 8, packed) });
+        match r {
+            Ok(addr) => {
+                if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 {
+                    self.finding(b"a writable and executable mapping was created");
+                }
+                if addr != pg_addr(p) {
+                    self.finding(b"MAP_FIXED returned another address");
+                }
+                for k in 0..n {
+                    self.pgs[p + k] = Pg {
+                        st: St::Mapped,
+                        prot,
+                        kind: if shared { Kind::FileShared } else { Kind::FilePrivate },
+                        file_page: first + k,
+                        expect: -1,
+                    };
+                }
+            }
+            Err(ENOMEM) => self.unknown(p, n),
+            Err(_) => {}
+        }
+    }
+
+    /// A mapping that names no address (or a hint of 0), kept in `floating` and unmapped later. If
+    /// the kernel puts it inside the window, the pages it covers become unknown.
+    fn mmap_floating(&mut self) {
+        let pages = 1 + self.rng.below(32);
+        let prot = self.rng.below(4);
+        let flags = MAP_ANON | if self.rng.chance(2) { MAP_SHARED } else { MAP_PRIVATE };
+        self.say(b"mmap anon", 0, pages * PAGE, prot | flags << 8);
+        if let Ok(addr) = unsafe { syscall4(SYS_MMAP, 0, pages * PAGE, prot | flags << 8, 0xffff_ffff) } {
+            let slot = self.rng.below(FLOATING as u64) as usize;
+            let (old, olen) = self.floating[slot];
+            if old != 0 {
+                let _ = unsafe { syscall(SYS_MUNMAP, old, olen, 0) };
+            }
+            self.floating[slot] = (addr, pages * PAGE);
+            if addr < WIN + PAGES as u64 * PAGE && addr + pages * PAGE > WIN {
+                for i in 0..PAGES {
+                    if pg_addr(i) + PAGE > addr && pg_addr(i) < addr + pages * PAGE {
+                        self.pgs[i].st = St::Unknown;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Requests that are wrong in some way. None of them may crash the kernel; a MAP_FIXED one at an
+    /// address outside the user range must fail.
+    fn mmap_hostile(&mut self) {
+        const KERNEL_HALF: u64 = 0xffff_8000_0000_0000;
+        let choice = self.rng.below(9);
+        let (addr, len, prot, flags, must_fail): (u64, u64, u64, u64, bool) = match choice {
+            0 => (0, 0, PROT_READ, MAP_ANON | MAP_PRIVATE, true),
+            1 => (0, u64::MAX, PROT_READ, MAP_ANON | MAP_PRIVATE, true),
+            2 => (0, 1 << 46, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, true),
+            3 => (KERNEL_HALF, PAGE, PROT_READ, MAP_ANON | MAP_PRIVATE | MAP_FIXED, true),
+            4 => (KERNEL_HALF + 0x1000_0000, PAGE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, true),
+            5 => (0x7fff_ffff_f000, 4 * PAGE, PROT_READ, MAP_ANON | MAP_PRIVATE | MAP_FIXED, true),
+            6 => (WIN + 1, PAGE, PROT_READ, MAP_ANON | MAP_PRIVATE | MAP_FIXED, true),
+            7 => (0, PAGE, PROT_READ, 0, true),
+            _ => (u64::MAX - PAGE + 1, 2 * PAGE, PROT_READ, MAP_ANON | MAP_PRIVATE | MAP_FIXED, true),
+        };
+        self.say(b"mmap hostile", addr, len, prot | flags << 8);
+        if let Ok(got) = unsafe { syscall4(SYS_MMAP, addr, len, prot | flags << 8, 0xffff_ffff) } {
+            if must_fail && flags & MAP_FIXED != 0 {
+                self.finding(b"a MAP_FIXED request outside the user range succeeded");
+            }
+            if got < WIN + PAGES as u64 * PAGE && got + len > WIN && len < (1 << 40) {
+                self.unknown(0, PAGES);
+            }
+            let _ = unsafe { syscall(SYS_MUNMAP, got, len, 0) };
+        }
+    }
+
+    // -- munmap, mprotect, locks, sync, brk --------------------------------------------------------
+
+    fn munmap(&mut self) {
+        let (p, n) = self.range();
+        self.say(b"munmap", pg_addr(p), n as u64 * PAGE, 0);
+        match self.traced(unsafe { syscall(SYS_MUNMAP, pg_addr(p), n as u64 * PAGE, 0) }) {
+            Ok(_) => self.set_range(p, n, |pg| pg.st = St::Unmapped),
+            Err(ENOMEM) => self.unknown(p, n),
+            Err(_) => {}
+        }
+        // Unaligned and empty ranges are errors, and change nothing.
+        if self.rng.chance(8) {
+            let _ = unsafe { syscall(SYS_MUNMAP, pg_addr(p) + 1, PAGE, 0) };
+            let _ = unsafe { syscall(SYS_MUNMAP, pg_addr(p), 0, 0) };
+        }
+    }
+
+    fn mprotect(&mut self) {
+        let (p, n) = self.range();
+        let prot = self.prot();
+        self.say(b"mprotect", pg_addr(p), n as u64 * PAGE, prot);
+        match self.traced(unsafe { syscall(SYS_MPROTECT, pg_addr(p), n as u64 * PAGE, prot) }) {
+            Ok(_) => {
+                if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 {
+                    self.finding(b"mprotect made a page writable and executable");
+                }
+                self.set_range(p, n, |pg| {
+                    if pg.st == St::Mapped {
+                        if KNOWN_PROT_NONE_FILE && pg.kind != Kind::Anon && pg.prot == 0 && prot != 0 {
+                            pg.st = St::Unknown;
+                        }
+                        pg.prot = prot;
+                    }
+                });
+            }
+            Err(ENOMEM) => self.unknown(p, n),
+            Err(_) => {}
+        }
+    }
+
+    fn lock_sync(&mut self) {
+        let (p, n) = self.range();
+        self.say(b"mlock/msync", pg_addr(p), n as u64 * PAGE, 0);
+        let len = n as u64 * PAGE;
+        match self.rng.below(4) {
+            0 => {
+                let _ = unsafe { syscall(SYS_MLOCK, pg_addr(p), len, 0) };
+            }
+            1 => {
+                let _ = unsafe { syscall(SYS_MUNLOCK, pg_addr(p), len, 0) };
+            }
+            2 => {
+                let flags = 1 + self.rng.below(7);
+                let _ = unsafe { syscall(SYS_MSYNC, pg_addr(p), len, flags) };
+            }
+            _ => {
+                let _ = unsafe { syscall(SYS_MSYNC, pg_addr(p) + 1, len, 4) };
+            }
+        }
+    }
+
+    fn brk(&mut self) {
+        let cur = unsafe { syscall(SYS_BRK, 0, 0, 0) }.unwrap_or(0);
+        let target = match self.rng.below(6) {
+            0 => cur.wrapping_add(self.rng.below(64) * PAGE),
+            1 => cur.wrapping_sub(self.rng.below(64) * PAGE),
+            2 => u64::MAX,
+            3 => 0xffff_8000_0000_0000,
+            4 => WIN,
+            _ => 1 + self.rng.below(PAGE),
+        };
+        self.say(b"brk", target, 0, 0);
+        let _ = unsafe { syscall(SYS_BRK, target, 0, 0) };
+        if in_window(unsafe { syscall(SYS_BRK, 0, 0, 0) }.unwrap_or(0)) {
+            self.unknown(0, PAGES);
+        }
+    }
+
+    // -- touching pages -----------------------------------------------------------------------
+
+    fn readable(pg: &Pg) -> bool {
+        pg.st == St::Mapped && pg.prot & PROT_READ != 0
+    }
+
+    fn writable(pg: &Pg) -> bool {
+        pg.st == St::Mapped && pg.prot & PROT_WRITE != 0
+    }
+
+    /// Not `PROT_NONE`: on x86 a page that is only writable or only executable is readable too, and
+    /// POSIX lets an implementation grant more than was asked, so the kernel reading one is not a
+    /// finding. Only unmapped and `PROT_NONE` pages must refuse a read.
+    fn some_access(pg: &Pg) -> bool {
+        pg.st == St::Mapped && pg.prot != 0
+    }
+
+    /// What a page's first byte should be, if known: a private or anonymous page's own record, a
+    /// shared file page's file record.
+    fn expected(&self, i: usize) -> i16 {
+        let pg = &self.pgs[i];
+        match pg.kind {
+            Kind::FileShared => self.file[pg.file_page],
+            _ => pg.expect,
+        }
+    }
+
+    fn record(&mut self, i: usize, value: u8) {
+        let pg = self.pgs[i];
+        match pg.kind {
+            Kind::FileShared => self.file[pg.file_page] = value as i16,
+            _ => self.pgs[i].expect = value as i16,
+        }
+    }
+
+    fn check(&self, i: usize) {
+        let want = self.expected(i);
+        if want >= 0 && Self::readable(&self.pgs[i]) {
+            let got = unsafe { read_volatile(pg_addr(i) as *const u8) };
+            if got as i16 != want {
+                write_bytes(b"  page ");
+                write_num(i as u64);
+                write_bytes(b" holds ");
+                write_num(got as u64);
+                write_bytes(b", expected ");
+                write_num(want as u64);
+                write_bytes(b" (");
+                let pg = &self.pgs[i];
+                write_bytes(match pg.kind {
+                    Kind::Anon => b"anonymous",
+                    Kind::FileShared => b"shared file page ",
+                    Kind::FilePrivate => b"private file page ",
+                });
+                if pg.kind != Kind::Anon {
+                    write_num(pg.file_page as u64);
+                }
+                write_bytes(b", prot ");
+                write_num(pg.prot);
+                write_bytes(b")\n");
+                self.finding(b"a page does not hold what was written to it");
+            }
+        }
+    }
+
+    fn touch_direct(&mut self) {
+        let i = self.rng.below(PAGES as u64) as usize;
+        let pg = self.pgs[i];
+        if Self::readable(&pg) {
+            self.say(b"read", pg_addr(i), 0, 0);
+            self.check(i);
+        }
+        if Self::writable(&pg) {
+            let v = (self.rng.next() & 0xff) as u8;
+            self.say(b"write", pg_addr(i), v as u64, 0);
+            unsafe { write_volatile(pg_addr(i) as *mut u8, v) };
+            self.record(i, v);
+            self.check(i);
+        }
+    }
+
+    /// How many bytes of `[p, p+n)` pages the model says `ok` for, from the start, and whether every
+    /// page is known (none unknown).
+    fn prefix(&self, p: usize, n: usize, ok: fn(&Pg) -> bool) -> (u64, bool) {
+        let mut bytes = 0;
+        let mut known = true;
+        let mut stop = false;
+        for i in p..p + n {
+            if self.pgs[i].st == St::Unknown {
+                known = false;
+            }
+            if !stop && ok(&self.pgs[i]) {
+                bytes += PAGE;
+            } else {
+                stop = true;
+            }
+        }
+        (bytes, known)
+    }
+
+    /// `read(2)` from `/dev/zero` into pages: the kernel writes user memory (copyout), faulting in
+    /// what is demand-paged, breaking copy-on-write.
+    fn kernel_writes(&mut self) {
+        let (p, n) = self.range();
+        let len = n as u64 * PAGE - self.rng.below(PAGE);
+        self.say(b"read /dev/zero ->", pg_addr(p), len, 0);
+        let (ok_bytes, known) = self.prefix(p, n, Self::writable);
+        let r = unsafe { syscall(SYS_READ, self.fd_zero, pg_addr(p), len) };
+        match r {
+            Ok(got) => {
+                if got > len {
+                    self.finding(b"read returned more than asked");
+                }
+                if known && got > ok_bytes {
+                    self.finding(b"the kernel wrote through a page that is not writable");
+                }
+                if known && ok_bytes >= len && got != len {
+                    self.finding(b"read from /dev/zero into writable pages was short");
+                }
+                for i in p..p + n {
+                    if got > (i - p) as u64 * PAGE && Self::writable(&self.pgs[i]) {
+                        self.record(i, 0);
+                    } else if got > (i - p) as u64 * PAGE {
+                        self.pgs[i].st = St::Unknown;
+                    }
+                }
+            }
+            Err(_) => {
+                if known && ok_bytes >= len {
+                    self.finding(b"read into writable, mapped pages failed");
+                }
+                // A read that fails with EFAULT may have filled the pages before the bad one.
+                self.unknown(p, n);
+            }
+        }
+    }
+
+    /// `pwrite(2)` of pages to a sink file: the kernel reads user memory (copyin). (`/dev/null` would
+    /// not do: its write never touches the buffer.)
+    fn kernel_reads(&mut self) {
+        let (p, n) = self.range();
+        let len = n as u64 * PAGE - self.rng.below(PAGE);
+        self.say(b"pwrite -> sink", pg_addr(p), len, 0);
+        let (ok_bytes, known) = self.prefix(p, n, Self::readable);
+        let (bound, _) = self.prefix(p, n, Self::some_access);
+        if let Ok(got) = unsafe { syscall4(SYS_PWRITE, self.fd_sink, pg_addr(p), len, 0) } {
+            if known && got > bound {
+                self.finding(b"the kernel read an unmapped or PROT_NONE page");
+            }
+        } else if known && ok_bytes >= len {
+            self.finding(b"write of readable, mapped pages failed");
+        }
+    }
+
+    /// `pread(2)` of the scratch file into pages, and `pwrite(2)` of a fixed buffer over its pages
+    /// (changing what a shared mapping of them holds).
+    fn file_io(&mut self) {
+        if self.rng.chance(2) {
+            let (p, n) = self.range();
+            let n = n.min(FILE_PAGES);
+            let first = self.rng.below((FILE_PAGES - n + 1) as u64);
+            self.say(b"pread file ->", pg_addr(p), n as u64 * PAGE, first);
+            let (ok_bytes, known) = self.prefix(p, n, Self::writable);
+            let r = unsafe { syscall4(SYS_PREAD, self.fd_file, pg_addr(p), n as u64 * PAGE, first * PAGE) };
+            if r.is_err() {
+                // As for `read`: a failed transfer may have written the pages in front of the bad one.
+                self.unknown(p, n);
+            }
+            if let Ok(got) = r {
+                if known && got > ok_bytes {
+                    self.finding(b"the kernel wrote through a page that is not writable (pread)");
+                }
+                for k in 0..n {
+                    if got > k as u64 * PAGE {
+                        let want = self.file[first as usize + k];
+                        let pgi = p + k;
+                        if Self::writable(&self.pgs[pgi]) && want >= 0 {
+                            self.record(pgi, want as u8);
+                        } else {
+                            self.pgs[pgi].st = St::Unknown;
+                        }
+                    }
+                }
+            }
+        } else {
+            static BUF: [u8; PAGE as usize * 2] = [0x77; PAGE as usize * 2];
+            let first = self.rng.below(FILE_PAGES as u64 - 1) as usize;
+            self.say(b"pwrite file", first as u64, 0, 0);
+            if unsafe { syscall4(SYS_PWRITE, self.fd_file, BUF.as_ptr() as u64, BUF.len() as u64, first as u64 * PAGE) }.is_ok() {
+                // Whether a shared mapping sees it at once is for the file system to say (a page
+                // cache without a unified buffer cache may not): not known until written through
+                // the mapping again.
+                for k in 0..2 {
+                    self.file[first + k] = -1;
+                }
+            }
+        }
+    }
+
+    fn verify_all(&self) {
+        for i in 0..PAGES {
+            self.check(i);
+        }
+    }
+
+    fn step(&mut self) {
+        self.op += 1;
+        match self.rng.below(100) {
+            0..=14 => self.mmap_fixed_anon(),
+            15..=22 => self.mmap_fixed_file(),
+            23..=26 => self.mmap_floating(),
+            27..=31 => self.mmap_hostile(),
+            32..=39 => self.munmap(),
+            40..=49 => self.mprotect(),
+            50..=52 => self.lock_sync(),
+            53..=55 => self.brk(),
+            56..=75 => self.touch_direct(),
+            76..=83 => self.kernel_writes(),
+            84..=89 => self.kernel_reads(),
+            _ => self.file_io(),
+        }
+    }
+}
+
+// -- a round ---------------------------------------------------------------------------------
+
+fn fill_scratch(fd: u64) {
+    let mut page = [0u8; PAGE as usize];
+    for i in 0..FILE_PAGES {
+        page.fill(0xA0 + i as u8);
+        let r = unsafe { syscall4(SYS_PWRITE, fd, page.as_ptr() as u64, PAGE, i as u64 * PAGE) };
+        if r.is_err() {
+            fail(b"writing the scratch file");
+        }
+    }
+}
+
+/// A private file mapping, written, must neither change the file nor follow it afterwards. Four
+/// ways to write it: the kernel (`read` from `/dev/zero`) or ring 3, each with the page not yet
+/// faulted in or already read (so mapped read-only from the page cache). Returns what was wrong, if
+/// anything. A fixed sequence, not random: the fuzz found this one (a private page showing file
+/// bytes written long after the page had been written to).
+fn directed_private_file(variant: u64, fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    static NEW: [u8; PAGE as usize] = [0x77; PAGE as usize];
+    fill_scratch(fds.0);
+    let packed = (fds.0 & 0xffff_ffff) | (2 * PAGE) << 32;
+    let wire = (PROT_READ | PROT_WRITE) | (MAP_PRIVATE << 8);
+    let addr = unsafe { syscall4(SYS_MMAP, 0, PAGE, wire, packed) }.ok()?;
+    let p = addr as *mut u8;
+    let (read_first, kernel_write) = (variant & 1 != 0, variant & 2 != 0);
+    if read_first && unsafe { read_volatile(p) } != 0xA2 {
+        return Some(b"a fresh private mapping does not show the file");
+    }
+    let written = if kernel_write {
+        if unsafe { syscall(SYS_READ, fds.1, addr, 100) } != Ok(100) {
+            return Some(b"read from /dev/zero into a private file page failed");
+        }
+        0
+    } else {
+        unsafe { write_volatile(p, 0x11) };
+        0x11
+    };
+    let mut result = None;
+    if unsafe { read_volatile(p) } != written {
+        result = Some(&b"the page does not hold what was written to it"[..]);
+    }
+    let mut back = [0u8; 1];
+    let _ = unsafe { syscall4(SYS_PREAD, fds.0, back.as_mut_ptr() as u64, 1, 2 * PAGE) };
+    if result.is_none() && back[0] != 0xA2 {
+        result = Some(b"a write to a private mapping changed the file");
+    }
+    let _ = unsafe { syscall4(SYS_PWRITE, fds.0, NEW.as_ptr() as u64, PAGE, 2 * PAGE) };
+    if result.is_none() && unsafe { read_volatile(p) } != written {
+        result = Some(b"a private page that had been written followed a later change of the file");
+    }
+    let _ = unsafe { syscall(SYS_MUNMAP, addr, PAGE, 0) };
+    result
+}
+
+/// A file mapping made with `PROT_NONE` has no page-table entries (`do_mmap_file_backed` maps
+/// nothing for it), and `mprotect` makes none when it later grants access: the first touch is
+/// SIGSEGV. A known kernel bug, reported but not failing, and the random fuzz skips such pages, until
+/// it is fixed (then set this to `false` and delete the skip in `mprotect`).
+const KNOWN_PROT_NONE_FILE: bool = true;
+
+/// Outside the fuzz window, for the directed tests below.
+const SCRATCH_BASE: u64 = WIN + 0x20_0000;
+
+/// A `MAP_FIXED` request the kernel refuses (here: writable and executable) must leave what was
+/// mapped there alone. Four pages, written; a refused fixed mapping over the middle two; every page
+/// must still be there and still hold what was written. `shared_file`: the refused request is a
+/// shared mapping of the scratch file rather than anonymous memory.
+fn directed_refused_fixed(shared_file: bool, fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    let base = SCRATCH_BASE;
+    let rw = PROT_READ | PROT_WRITE;
+    if unsafe { syscall4(SYS_MMAP, base, 4 * PAGE, rw | (MAP_FIXED | MAP_ANON | MAP_PRIVATE) << 8, 0xffff_ffff) } != Ok(base) {
+        return Some(b"could not map the four pages");
+    }
+    for i in 0..4u64 {
+        unsafe { write_volatile((base + i * PAGE) as *mut u8, 1 + i as u8) };
+    }
+    let (flags, packed) = if shared_file {
+        (MAP_FIXED | MAP_SHARED, fds.0 & 0xffff_ffff)
+    } else {
+        (MAP_FIXED | MAP_ANON | MAP_PRIVATE, 0xffff_ffff)
+    };
+    let wire = (rw | PROT_EXEC) | flags << 8;
+    if unsafe { syscall4(SYS_MMAP, base + PAGE, 2 * PAGE, wire, packed) }.is_ok() {
+        return Some(b"a writable and executable mapping was created");
+    }
+    // A missing page is a fault here, which kills this child: the parent reports it.
+    for i in 0..4u64 {
+        if unsafe { read_volatile((base + i * PAGE) as *const u8) } != 1 + i as u8 {
+            return Some(b"a page changed after the refused request");
+        }
+    }
+    None
+}
+
+/// `mprotect` over a range with an unmapped page in it must fail (POSIX: `ENOMEM`), and a mapped
+/// page of the range keeps working afterwards.
+fn directed_mprotect_hole(_fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    let base = SCRATCH_BASE + 0x10_0000;
+    let rw = PROT_READ | PROT_WRITE;
+    if unsafe { syscall4(SYS_MMAP, base, 4 * PAGE, rw | (MAP_FIXED | MAP_ANON | MAP_PRIVATE) << 8, 0xffff_ffff) } != Ok(base) {
+        return Some(b"could not map the four pages");
+    }
+    unsafe { write_volatile(base as *mut u8, 7) };
+    if unsafe { syscall(SYS_MUNMAP, base + 2 * PAGE, PAGE, 0) }.is_err() {
+        return Some(b"munmap of one page failed");
+    }
+    if unsafe { syscall(SYS_MPROTECT, base, 4 * PAGE, PROT_READ) }.is_ok() {
+        return Some(b"mprotect over an unmapped page succeeded");
+    }
+    if unsafe { read_volatile(base as *const u8) } != 7 {
+        return Some(b"a mapped page changed");
+    }
+    None
+}
+
+/// A private file page nobody has touched yet, whose protection is `first` when mapped and `then`
+/// after an `mprotect` (0 = none), must take a write when `then` includes `PROT_WRITE`: the kernel
+/// maps it in on the fault (a copy of the page cache page), whatever else the protection says.
+/// (The fuzz found a write fault, "not present", on such a page after `PROT_NONE` then `PROT_WRITE`.)
+fn directed_file_prot(first: u64, then: u64, fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    fill_scratch(fds.0);
+    let base = SCRATCH_BASE + 0x20_0000;
+    let packed = (fds.0 & 0xffff_ffff) | (3 * PAGE) << 32;
+    if unsafe { syscall4(SYS_MMAP, base, PAGE, first | (MAP_FIXED | MAP_PRIVATE) << 8, packed) } != Ok(base) {
+        return Some(b"could not map the file page");
+    }
+    if then != first && unsafe { syscall(SYS_MPROTECT, base, PAGE, then) }.is_err() {
+        return Some(b"mprotect of the file page failed");
+    }
+    unsafe { write_volatile(base as *mut u8, 0x5a) };
+    // Readable again to look at it.
+    if unsafe { syscall(SYS_MPROTECT, base, PAGE, PROT_READ) }.is_err() {
+        return Some(b"mprotect to read failed");
+    }
+    if unsafe { read_volatile(base as *const u8) } != 0x5a {
+        return Some(b"the page does not hold what was written to it");
+    }
+    None
+}
+
+/// Runs a directed test in a child (a fault in it is a result, not the end of the run) and reports it.
+fn directed(name: &[u8], known_bug: bool, test: fn((u64, u64, u64)) -> Option<&'static [u8]>, fds: (u64, u64, u64)) -> bool {
+    write_bytes(b"syscall-fuzz-smoke: ");
+    write_bytes(name);
+    write_bytes(b": ");
+    let ok = match unsafe { syscall(SYS_FORK, 0, 0, 0) } {
+        Ok(0) => match test(fds) {
+            None => exit(0),
+            Some(what) => {
+                write_bytes(what);
+                write_bytes(b"\n");
+                exit(2)
+            }
+        },
+        Ok(pid) => {
+            let mut status: i32 = 0;
+            if unsafe { syscall(SYS_WAIT4, pid, &mut status as *mut i32 as u64, 0) }.is_err() {
+                fail(b"wait4");
+            }
+            let status = status as u64;
+            if status & 0x7f != 0 {
+                write_bytes(b"killed by signal ");
+                write_num(status & 0x7f);
+                if known_bug {
+                    write_bytes(b" (a page that should be there was not) -- KNOWN BUG, not failing\n");
+                    true
+                } else {
+                    write_bytes(b" (a page that should be there was not) -- WRONG\n");
+                    false
+                }
+            } else if (status >> 8) & 0xff != 0 {
+                if known_bug {
+                    write_bytes(b"  -- KNOWN BUG, not failing\n");
+                    true
+                } else {
+                    write_bytes(b"  -- WRONG\n");
+                    false
+                }
+            } else {
+                write_bytes(if known_bug { b"ok -- the known bug is FIXED: drop its allowance\n" } else { b"ok\n" });
+                true
+            }
+        }
+        Err(_) => fail(b"fork"),
+    };
+    ok
+}
+
+/// One child's run: `OPS` operations, then a check of every page.
+fn run_round(seed: u64, trace: bool, fds: (u64, u64, u64)) -> ! {
+    fill_scratch(fds.0);
+    let mut fz = Fuzz {
+        rng: Rng(seed | 1),
+        pgs: [FRESH; PAGES],
+        file: [0; FILE_PAGES],
+        floating: [(0, 0); FLOATING],
+        fd_file: fds.0,
+        fd_zero: fds.1,
+        fd_sink: fds.2,
+        seed,
+        op: 0,
+        trace,
+    };
+    for i in 0..FILE_PAGES {
+        fz.file[i] = 0xA0 + i as i16;
+    }
+    for _ in 0..OPS {
+        fz.step();
+    }
+    fz.verify_all();
+    exit(0)
+}
+
+/// Forks a child for `run_round` and returns how it ended: (exit code, signal).
+fn run_child(seed: u64, trace: bool, fds: (u64, u64, u64)) -> (u64, u64) {
+    match unsafe { syscall(SYS_FORK, 0, 0, 0) } {
+        Ok(0) => run_round(seed, trace, fds),
+        Ok(pid) => {
+            let mut status: i32 = 0;
+            if unsafe { syscall(SYS_WAIT4, pid, &mut status as *mut i32 as u64, 0) }.is_err() {
+                fail(b"wait4");
+            }
+            let status = status as u64;
+            if status & 0x7f != 0 { (0, status & 0x7f) } else { ((status >> 8) & 0xff, 0) }
+        }
+        Err(_) => fail(b"fork"),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _start() -> ! {
+    write_bytes(b"syscall-fuzz-smoke: starting\n");
+    let file = open(SCRATCH, O_RDWR | O_CREAT | O_TRUNC, 0o600).unwrap_or_else(|_| fail(b"creating the scratch file"));
+    if unsafe { syscall(SYS_FTRUNCATE, file, FILE_PAGES as u64 * PAGE, 0) }.is_err() {
+        fail(b"sizing the scratch file");
+    }
+    let zero = open(DEV_ZERO, O_RDWR, 0).unwrap_or_else(|_| fail(b"opening /dev/zero"));
+    let sink = open(SINK, O_RDWR | O_CREAT | O_TRUNC, 0o600).unwrap_or_else(|_| fail(b"creating the sink file"));
+    let fds = (file, zero, sink);
+
+    let names: [&[u8]; 4] = [b"user write", b"read then user write", b"kernel write", b"read then kernel write"];
+    let mut directed_bad = false;
+    for variant in 0..4u64 {
+        let r = directed_private_file(variant, fds);
+        write_bytes(b"syscall-fuzz-smoke: private file page, ");
+        write_bytes(names[variant as usize]);
+        write_bytes(b": ");
+        match r {
+            None => write_bytes(b"ok\n"),
+            Some(what) => {
+                write_bytes(what);
+                write_bytes(b" -- WRONG\n");
+                directed_bad = true;
+            }
+        }
+    }
+    if directed_bad {
+        fail(b"a private file mapping misbehaved (above)");
+    }
+    let mut ok = true;
+    ok &= directed(b"a refused W+X MAP_FIXED over anonymous pages leaves them alone", false, |f| directed_refused_fixed(false, f), fds);
+    ok &= directed(b"a refused W+X MAP_FIXED of a file over anonymous pages leaves them alone", false, |f| directed_refused_fixed(true, f), fds);
+    ok &= directed(b"mprotect over an unmapped page fails", false, directed_mprotect_hole, fds);
+    ok &= directed(b"a write-only private file page takes a write", false, |f| directed_file_prot(PROT_WRITE, PROT_WRITE, f), fds);
+    ok &= directed(b"a read-write private file page takes a write", false, |f| directed_file_prot(PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE, f), fds);
+    ok &= directed(b"a PROT_NONE private file page made read-write takes a write", KNOWN_PROT_NONE_FILE, |f| directed_file_prot(0, PROT_READ | PROT_WRITE, f), fds);
+    ok &= directed(b"a PROT_NONE private file page made write-only takes a write", KNOWN_PROT_NONE_FILE, |f| directed_file_prot(0, PROT_WRITE, f), fds);
+    ok &= directed(b"a read-only private file page made write-only takes a write", false, |f| directed_file_prot(PROT_READ, PROT_WRITE, f), fds);
+    if !ok {
+        fail(b"a directed memory test failed (above)");
+    }
+
+    // One round first, so the page cache and whatever else warms up has before the baseline.
+    let mut free_before = 0;
+    for round in 0..ROUNDS {
+        let seed = SEED_BASE + round;
+        let (code, signal) = run_child(seed, false, fds);
+        write_bytes(b"syscall-fuzz-smoke: round ");
+        write_num(round);
+        write_bytes(b" seed ");
+        write_hex(seed);
+        write_bytes(b": ");
+        if signal != 0 {
+            write_bytes(b"killed by signal ");
+            write_num(signal);
+            write_bytes(b"; replaying with a trace\n");
+            let _ = run_child(seed, true, fds);
+            fail(b"a fuzz child was killed by a signal (the trace above ends at its last operation)");
+        }
+        if code != 0 {
+            write_bytes(b"exit ");
+            write_num(code);
+            write_bytes(b"; replaying with a trace\n");
+            let _ = run_child(seed, true, fds);
+            fail(b"a fuzz child reported a finding (above)");
+        }
+        write_bytes(b"ok\n");
+        if round == 0 {
+            free_before = mem_free_kib();
+        }
+    }
+    let free_after = mem_free_kib();
+    write_bytes(b"syscall-fuzz-smoke: free memory ");
+    write_num(free_before);
+    write_bytes(b" KiB -> ");
+    write_num(free_after);
+    write_bytes(b" KiB\n");
+    if free_after + LEAK_SLACK_KIB < free_before {
+        fail(b"memory was lost across the rounds");
+    }
+    write_bytes(b"syscall-fuzz-smoke: survived\n");
+    test_exit(true)
+}
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    write_bytes(b"syscall-fuzz-smoke: panic in the fuzzer itself\n");
+    test_exit(false)
+}

@@ -9,6 +9,7 @@ members = [
   "regress/poll-syscall-smoke",
   "regress/tcp-syscall-smoke",
   "regress/net-fuzz-syscall-smoke",
+  "regress/syscall-fuzz-smoke",
   "regress/proc-smoke",
   "regress/itimer-syscall-smoke",
   "regress/uid-syscall-smoke",
@@ -347,6 +348,10 @@ harness = false
 
 [[test]]
 name = "cow_syscall_smoke"
+harness = false
+
+[[test]]
+name = "syscall_fuzz_smoke"
 harness = false
 
 [[test]]
