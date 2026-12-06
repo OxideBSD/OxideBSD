@@ -369,6 +369,7 @@ fn page_fault_handler(frame: &mut TrapFrame) {
                 Some(crate::process::mm::FileFill::NoMemory) => Some(false),
                 Some(crate::process::mm::FileFill::Failed) => None,
                 None => crate::process::mm::try_fill_anon(addr, write, exec)
+                    .or_else(|| crate::process::mm::try_fill_file_region(addr, write, exec, frame.from_user()))
                     .or_else(|| crate::process::mm::try_grow_user_stack(addr)),
             }
         };

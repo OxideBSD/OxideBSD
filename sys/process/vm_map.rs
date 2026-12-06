@@ -24,7 +24,12 @@ pub enum VmKind {
     /// A file, from page `page` of it: `content` is the kernel's identity for the file's
     /// contents (its vnode). From file page `eof_page` on, the file ended when it was mapped: a
     /// touch there is `SIGBUS` (POSIX), not `SIGSEGV`.
-    File { content: u64, page: u64, eof_page: u64 },
+    ///
+    /// `cache` is the page cache entry a private mapping's pages come from (`pagecache::entry_for`
+    /// at `mmap` time), if it has one: a page nobody has touched, whose page-table entry doesn't
+    /// exist (a mapping made `PROT_NONE`, later granted access), is made from it at its first touch
+    /// without asking the file system anything (`mm::try_fill_file_region`).
+    File { content: u64, page: u64, eof_page: u64, cache: Option<u64> },
     /// Device memory (`/dev/fb0`), never RAM.
     Phys,
     /// A SysV shared memory segment.
@@ -59,7 +64,7 @@ impl VmEntry {
     fn tail(&self, start: u64, at: u64) -> (u64, VmEntry) {
         let pages = (at - start) / PAGE;
         let kind = match self.kind {
-            VmKind::File { content, page, eof_page } => VmKind::File { content, page: page + pages, eof_page },
+            VmKind::File { content, page, eof_page, cache } => VmKind::File { content, page: page + pages, eof_page, cache },
             VmKind::Text { content, page } => VmKind::Text { content, page: page + pages },
             k => k,
         };
@@ -373,13 +378,13 @@ mod tests {
     #[test]
     fn file_pages_follow_splits() {
         let mut m = VmMap::new();
-        m.insert(0x10000, VmEntry::new(0x18000, PROT_READ, PROT_READ, false, VmKind::File { content: 7, page: 3, eof_page: 9 }))
+        m.insert(0x10000, VmEntry::new(0x18000, PROT_READ, PROT_READ, false, VmKind::File { content: 7, page: 3, eof_page: 9, cache: None }))
             .unwrap();
         m.remove(0x12000, 0x13000).unwrap();
         let kinds: Vec<_> = m.iter().map(|(s, e)| (s, e.kind)).collect();
         assert_eq!(
             kinds,
-            vec![(0x10000, VmKind::File { content: 7, page: 3, eof_page: 9 }), (0x13000, VmKind::File { content: 7, page: 6, eof_page: 9 })]
+            vec![(0x10000, VmKind::File { content: 7, page: 3, eof_page: 9, cache: None }), (0x13000, VmKind::File { content: 7, page: 6, eof_page: 9, cache: None })]
         );
     }
 
@@ -387,7 +392,7 @@ mod tests {
     fn protect() {
         let mut m = VmMap::new();
         m.insert(0x10000, anon(0x14000)).unwrap();
-        m.insert(0x14000, VmEntry::new(0x16000, PROT_READ, PROT_READ, true, VmKind::File { content: 1, page: 0, eof_page: 2 }))
+        m.insert(0x14000, VmEntry::new(0x16000, PROT_READ, PROT_READ, true, VmKind::File { content: 1, page: 0, eof_page: 2, cache: None }))
             .unwrap();
         assert_eq!(m.protect(0x10000, 0x17000, PROT_READ), Err(MapError::Unmapped));
         assert_eq!(m.protect(0x13000, 0x15000, RW), Err(MapError::Exceeds));

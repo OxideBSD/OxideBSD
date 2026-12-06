@@ -483,9 +483,6 @@ impl Fuzz {
                 }
                 self.set_range(p, n, |pg| {
                     if pg.st == St::Mapped {
-                        if KNOWN_PROT_NONE_FILE && pg.kind != Kind::Anon && pg.prot == 0 && prot != 0 {
-                            pg.st = St::Unknown;
-                        }
                         pg.prot = prot;
                     }
                 });
@@ -811,12 +808,6 @@ fn directed_private_file(variant: u64, fds: (u64, u64, u64)) -> Option<&'static 
     result
 }
 
-/// A file mapping made with `PROT_NONE` has no page-table entries (`do_mmap_file_backed` maps
-/// nothing for it), and `mprotect` makes none when it later grants access: the first touch is
-/// SIGSEGV. A known kernel bug, reported but not failing, and the random fuzz skips such pages, until
-/// it is fixed (then set this to `false` and delete the skip in `mprotect`).
-const KNOWN_PROT_NONE_FILE: bool = true;
-
 /// Outside the fuzz window, for the directed tests below.
 const SCRATCH_BASE: u64 = WIN + 0x20_0000;
 
@@ -893,6 +884,76 @@ fn directed_file_prot(first: u64, then: u64, fds: (u64, u64, u64)) -> Option<&'s
     }
     if unsafe { read_volatile(base as *const u8) } != 0x5a {
         return Some(b"the page does not hold what was written to it");
+    }
+    None
+}
+
+/// A file mapped `PROT_NONE` (private or shared) and then granted access: reading it shows the
+/// file's content, and a write through a shared one reaches the file (written back at `munmap`).
+fn directed_none_file(shared: bool, write: bool, fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    fill_scratch(fds.0);
+    let area = SCRATCH_BASE + 0x30_0000;
+    // A shared mapping is written back only when it covers the whole file from the start
+    // (`writeback_region`), so a shared write test maps all of it and looks at page 3 in it; the
+    // others map just page 3.
+    let whole = shared && write;
+    let (base, len, packed) = if whole {
+        (area, FILE_PAGES as u64 * PAGE, fds.0 & 0xffff_ffff)
+    } else {
+        (area, PAGE, (fds.0 & 0xffff_ffff) | (3 * PAGE) << 32)
+    };
+    let page3 = if whole { base + 3 * PAGE } else { base };
+    let flags = MAP_FIXED | if shared { MAP_SHARED } else { MAP_PRIVATE };
+    if unsafe { syscall4(SYS_MMAP, base, len, flags << 8, packed) } != Ok(base) {
+        return Some(b"could not map the file");
+    }
+    let prot = if write { PROT_READ | PROT_WRITE } else { PROT_READ };
+    if unsafe { syscall(SYS_MPROTECT, page3, PAGE, prot) }.is_err() {
+        return Some(b"mprotect of the file page failed");
+    }
+    if unsafe { read_volatile(page3 as *const u8) } != 0xA3 {
+        return Some(b"the page does not show the file's content");
+    }
+    if write {
+        unsafe { write_volatile(page3 as *mut u8, 0x5a) };
+        let _ = unsafe { syscall(SYS_MUNMAP, base, len, 0) };
+        let mut back = [0u8; 1];
+        let _ = unsafe { syscall4(SYS_PREAD, fds.0, back.as_mut_ptr() as u64, 1, 3 * PAGE) };
+        let want = if shared { 0x5a } else { 0xA3 };
+        if back[0] != want {
+            return Some(if shared {
+                b"a write through a shared mapping did not reach the file"
+            } else {
+                b"a write to a private mapping reached the file"
+            });
+        }
+    }
+    None
+}
+
+/// A shared file mapping written and unmapped: the write is in the file. Known not to hold for a
+/// mapping of part of a file (`partial`): `writeback_region` writes the whole file in one call and so
+/// skips any mapping that does not cover all of it from offset 0, which loses every write through
+/// such a mapping.
+fn directed_shared_write(partial: bool, fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    fill_scratch(fds.0);
+    let base = SCRATCH_BASE + 0x40_0000;
+    // The whole file from the start, or just its page 3 (which `writeback_region` does not write back).
+    let (len, packed, page3) = if partial {
+        (PAGE, (fds.0 & 0xffff_ffff) | (3 * PAGE) << 32, base)
+    } else {
+        (FILE_PAGES as u64 * PAGE, fds.0 & 0xffff_ffff, base + 3 * PAGE)
+    };
+    let wire = (PROT_READ | PROT_WRITE) | (MAP_FIXED | MAP_SHARED) << 8;
+    if unsafe { syscall4(SYS_MMAP, base, len, wire, packed) } != Ok(base) {
+        return Some(b"could not map the file");
+    }
+    unsafe { write_volatile(page3 as *mut u8, 0x5a) };
+    let _ = unsafe { syscall(SYS_MUNMAP, base, len, 0) };
+    let mut back = [0u8; 1];
+    let _ = unsafe { syscall4(SYS_PREAD, fds.0, back.as_mut_ptr() as u64, 1, 3 * PAGE) };
+    if back[0] != 0x5a {
+        return Some(b"a write through a shared mapping did not reach the file");
     }
     None
 }
@@ -1022,8 +1083,14 @@ pub extern "C" fn _start() -> ! {
     ok &= directed(b"mprotect over an unmapped page fails", false, directed_mprotect_hole, fds);
     ok &= directed(b"a write-only private file page takes a write", false, |f| directed_file_prot(PROT_WRITE, PROT_WRITE, f), fds);
     ok &= directed(b"a read-write private file page takes a write", false, |f| directed_file_prot(PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE, f), fds);
-    ok &= directed(b"a PROT_NONE private file page made read-write takes a write", KNOWN_PROT_NONE_FILE, |f| directed_file_prot(0, PROT_READ | PROT_WRITE, f), fds);
-    ok &= directed(b"a PROT_NONE private file page made write-only takes a write", KNOWN_PROT_NONE_FILE, |f| directed_file_prot(0, PROT_WRITE, f), fds);
+    ok &= directed(b"a PROT_NONE private file page made read-write takes a write", false, |f| directed_file_prot(0, PROT_READ | PROT_WRITE, f), fds);
+    ok &= directed(b"a PROT_NONE private file page made write-only takes a write", false, |f| directed_file_prot(0, PROT_WRITE, f), fds);
+    ok &= directed(b"a PROT_NONE private file page made readable shows the file", false, |f| directed_none_file(false, false, f), fds);
+    ok &= directed(b"a PROT_NONE shared file page made readable shows the file", false, |f| directed_none_file(true, false, f), fds);
+    ok &= directed(b"a PROT_NONE private file page made writable keeps its writes to itself", false, |f| directed_none_file(false, true, f), fds);
+    ok &= directed(b"a PROT_NONE shared file page made writable writes the file", false, |f| directed_none_file(true, true, f), fds);
+    ok &= directed(b"a shared mapping of a whole file writes it at munmap", false, |f| directed_shared_write(false, f), fds);
+    ok &= directed(b"a shared mapping of part of a file writes it at munmap", true, |f| directed_shared_write(true, f), fds);
     ok &= directed(b"a read-only private file page made write-only takes a write", false, |f| directed_file_prot(PROT_READ, PROT_WRITE, f), fds);
     if !ok {
         fail(b"a directed memory test failed (above)");

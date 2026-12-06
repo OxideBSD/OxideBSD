@@ -299,11 +299,118 @@ pub fn try_fill_anon(fault_addr: u64, write: bool, exec: bool) -> Option<bool> {
     mapped
 }
 
+/// The first touch of a file mapping's page that has no page-table entry at all (OxideBSD-doc
+/// `VMMAP.md` §5): a mapping made `PROT_NONE` maps nothing (`do_mmap_file_backed`), and `mprotect`
+/// granting access later only updates the map, so the page is made here from what the map records,
+/// as `try_fill_anon` makes an anonymous one. `Some(true)` made (or someone else has), `Some(false)`
+/// no memory, `None` not this fault's (not a file page, the protection doesn't allow the access, past
+/// the file's end: `SIGBUS`, or the page can't be had without waiting).
+///
+/// A private mapping's page comes from the page cache (`VmKind::File::cache`): shown read-only and
+/// shared as a mapping made whole shows it, or, when the map allows writing, a private copy. A shared
+/// mapping's page is `MMAP_FILE_CACHE`'s frame, as `mmap` would have mapped it. A fault from a copy
+/// routine (`from_user` false) never waits: a page the cache has to read from the disk is left.
+pub fn try_fill_file_region(fault_addr: u64, write: bool, exec: bool, from_user: bool) -> Option<bool> {
+    use super::vm_map::{PROT_EXEC, PROT_READ, PROT_WRITE, VmKind};
+    use memory::address_space::{CACHED_LEAF, MAY_WRITE_LEAF, SHARED_LEAF};
+    if scheduler::current_pid() == 0 || fault_addr >= crate::memory::usercopy::VM_MAXUSER {
+        return None;
+    }
+    let phys_offset = memory::phys_mem_offset();
+    let (l4_frame, _) = x86_64::registers::control::Cr3::read();
+    let vm = CURRENT_VM.load(Ordering::Acquire);
+    if vm.is_null() || CURRENT_VM_L4.load(Ordering::Acquire) != l4_frame.start_address().as_u64() {
+        return None;
+    }
+    let page_va = fault_addr & !0xfff;
+    // What the map says about the page: its protection, and where its contents come from.
+    let lookup = || {
+        // SAFETY: the running address space's state, alive while its table is CR3's.
+        let state = unsafe { &*vm }.try_lock()?;
+        let (start, e) = state.map.lookup(fault_addr)?;
+        let VmKind::File { content, page, eof_page, cache } = e.kind else {
+            return None;
+        };
+        let file_page = page + (page_va - start) / 4096;
+        let need = if exec { PROT_EXEC } else if write { PROT_WRITE } else { PROT_READ };
+        (file_page < eof_page && e.prot & need != 0).then_some((e.prot, e.max_prot, e.shared, content, cache, file_page))
+    };
+    let (prot, max_prot, shared, content, cache, file_page) = lookup()?;
+    let l4_ptr = (phys_offset + l4_frame.start_address().as_u64())
+        .as_mut_ptr::<x86_64::structures::paging::PageTable>();
+    // SAFETY: CR3's level-4 table is live and reachable through the physical-memory window, and
+    // nothing else touches page tables while this runs (single core, IF clear).
+    let mut mapper =
+        unsafe { x86_64::structures::paging::OffsetPageTable::new(&mut *l4_ptr, phys_offset) };
+    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(page_va));
+    // A slot in use (a page, PROT_NONE, a file page not filled yet) isn't this fault's to fill.
+    if memory::address_space::leaf_entry(mapper.level_4_table_mut(), phys_offset, page.start_address())
+        .is_some_and(|e| !e.is_unused())
+    {
+        return None;
+    }
+    let p = prot as u64;
+    // The frame to map, and the flags to map it with.
+    let (frame, flags) = if shared {
+        // The cache is a spin lock the interrupted code might hold: never waited for here.
+        let frame = MMAP_FILE_CACHE.try_lock()?.get(&content)?.get(file_page as usize).copied()?;
+        let mut flags = prot_leaf_flags(p) | SHARED_LEAF;
+        if max_prot & PROT_WRITE != 0 {
+            flags |= MAY_WRITE_LEAF;
+        }
+        (frame, flags)
+    } else {
+        let id = cache?;
+        let from = if from_user { memory::pagecache::Fill::UserFault } else { memory::pagecache::Fill::KernelFault };
+        let src = match memory::pagecache::fill(id, file_page, from) {
+            Ok(frame) => frame,
+            Err(memory::pagecache::FillError::NoMemory) => return Some(false),
+            Err(memory::pagecache::FillError::Unavailable) => return None,
+        };
+        // The fill may have slept on the disk: the page may have been made, or the mapping changed,
+        // meanwhile. Only the same file page of the same mapping, still unmade, is this one's.
+        if lookup() != Some((prot, max_prot, shared, content, cache, file_page))
+            || memory::address_space::leaf_entry(mapper.level_4_table_mut(), phys_offset, page.start_address())
+                .is_some_and(|e| !e.is_unused())
+        {
+            return Some(true);
+        }
+        if prot & PROT_WRITE == 0 {
+            let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | SHARED_LEAF | CACHED_LEAF;
+            if prot & PROT_EXEC == 0 {
+                flags |= crate::cpu::nx::no_execute();
+            }
+            (src, flags)
+        } else {
+            // Writable: this process's own copy, the cache's page left as it is (PAGECACHE.md §3.2).
+            let copy = memory::try_with_frame_allocator(|fa| fa.allocate_frame())??;
+            let from_ptr = (phys_offset + src.start_address().as_u64()).as_ptr::<u8>();
+            let to_ptr = (phys_offset + copy.start_address().as_u64()).as_mut_ptr::<u8>();
+            // SAFETY: a live cache frame, and a frame just allocated.
+            unsafe { core::ptr::copy_nonoverlapping(from_ptr, to_ptr, 4096) };
+            (copy, prot_leaf_flags(p))
+        }
+    };
+    let parent = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+    let mapped = memory::try_with_frame_allocator(|fa| {
+        // SAFETY: `page` is unused (checked above) and inside this process's own mapping.
+        unsafe { mapper.map_to_with_table_flags(page, frame, flags, parent, fa) }
+            .map(|flush| flush.flush())
+            .ok()
+            .map(|()| true)
+    })
+    .flatten();
+    if mapped == Some(true) {
+        count_fault(false);
+    }
+    mapped
+}
+
 /// Fills the anonymous pages of `[addr, end)` the map allows reading (`mlock`, `mlockall`):
 /// `EAGAIN` with no memory for them.
 fn fill_anon_range(addr: u64, end: u64) -> Result<(), u64> {
     for va in (addr & !0xfff..end).step_by(4096) {
-        if try_fill_anon(va, false, false) == Some(false) {
+        if try_fill_anon(va, false, false).or_else(|| try_fill_file_region(va, false, false, true)) == Some(false) {
             return Err(crate::syscall::EAGAIN);
         }
     }
@@ -1321,7 +1428,7 @@ fn do_mmap_file_backed(
         use super::vm_map::{PROT_ALL, PROT_EXEC, PROT_READ as R, VmEntry, VmKind};
         // A shared mapping of a file opened read-only can never be made writable (`mprotect`).
         let max_prot = if !private && !fd_writable { R | PROT_EXEC } else { PROT_ALL };
-        let kind = VmKind::File { content: content_id, page: file_page, eof_page: file_page + covered_pages };
+        let kind = VmKind::File { content: content_id, page: file_page, eof_page: file_page + covered_pages, cache: cache_entry };
         reserve(caller_pid, fixed_base, hint, region_len, |end| VmEntry::new(end, map_prot(prot), max_prot, !private, kind))?
     };
 
@@ -1888,8 +1995,11 @@ pub fn do_mprotect(caller_pid: Pid, addr: u64, len: u64, prot: u64) -> Result<u6
             shared_written = true;
         }
     }
-    if shared_written {
-        // A `MAP_SHARED` file mapping made writable is written back like one mapped writable.
+    if shared_written || writable {
+        // A `MAP_SHARED` file mapping made writable is written back like one mapped writable, also
+        // when none of its pages exist yet (a mapping made `PROT_NONE`: `try_fill_file_region` makes
+        // them at their first touch). The map has already refused a range past its maximum
+        // protection (`EACCES`).
         let mut shared = me.vm();
         for r in shared.mmap_file_regions.iter_mut().filter(|r| r.shared) {
             if r.va_start <= end_inclusive && addr < r.va_start + r.npages * 4096 {
