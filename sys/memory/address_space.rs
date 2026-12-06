@@ -80,6 +80,13 @@ pub const COW_LEAF: PageTableFlags = PageTableFlags::BIT_53;
 /// fills it (`process::mm::try_fill_file_page`). Owns no frame. Never with `PROT_NONE_LEAF`.
 pub const FILE_LEAF: PageTableFlags = PageTableFlags::BIT_54;
 
+/// Marks a page of a `MAP_SHARED|MAP_ANON` mapping: a frame this address space owns, counted in
+/// `memory::refs` like a private one (so it is freed when the last address space drops it, not left
+/// to a separate store as `SHARED_LEAF` frames are), but shared *writable* across `fork`: the child
+/// maps the same frame with the same flags, no copy-on-write, so each sees the other's writes. Never
+/// with `COW_LEAF`. A `PROT_NONE` page keeps it too.
+pub const SHARED_ANON_LEAF: PageTableFlags = PageTableFlags::BIT_55;
+
 /// Whether `entry` is a `FILE_LEAF` page: `Some((cache entry, file page, executable))`.
 pub fn file_entry(entry: &PageTableEntry) -> Option<(u64, u64, bool)> {
     let flags = entry.flags();
@@ -161,6 +168,45 @@ pub fn leaf_entry(l4: &mut PageTable, physical_memory_offset: VirtAddr, va: Virt
         table = unsafe { frame_to_page_table(frame, physical_memory_offset) };
     }
     Some(&mut table[va.p1_index()])
+}
+
+/// The lowest page-aligned address in `[from, end)` whose level-1 entry is in use (present, or
+/// `PROT_NONE`, or not filled yet), skipping every absent table whole. A call that walks a range the
+/// caller chose (`munmap`, `mprotect`) must use this, not a page at a time: `munmap(p, 1 << 46)` is a
+/// valid request, with interrupts masked for the whole call, and a walk of every page in it takes
+/// hours. `end` must be at most `VM_MAXUSER` (so every address walked is canonical).
+pub fn next_leaf(l4: &mut PageTable, physical_memory_offset: VirtAddr, from: u64, end: u64) -> Option<u64> {
+    let mut va = from & !0xfff;
+    while va < end {
+        let v = VirtAddr::new(va);
+        let mut table: &mut PageTable = &mut *l4;
+        let mut skip = None;
+        for (index, span) in [(v.p4_index(), 1u64 << 39), (v.p3_index(), 1 << 30), (v.p2_index(), 1 << 21)] {
+            let flags = table[index].flags();
+            let frame = if flags.contains(PageTableFlags::PRESENT) && !flags.contains(PageTableFlags::HUGE_PAGE) {
+                table[index].frame().ok()
+            } else {
+                None
+            };
+            let Some(frame) = frame else {
+                skip = Some(span);
+                break;
+            };
+            // SAFETY: a present, non-huge entry points at a live page table, reachable through the
+            // physical-memory window; the caller's `&mut` to `l4` stands for the whole tree.
+            table = unsafe { frame_to_page_table(frame, physical_memory_offset) };
+        }
+        match skip {
+            Some(span) => va = (va & !(span - 1)).checked_add(span)?,
+            None => {
+                if !table[v.p1_index()].is_unused() {
+                    return Some(va);
+                }
+                va += 4096;
+            }
+        }
+    }
+    None
 }
 
 /// A separate top-level page table — a distinct virtual address space from the kernel's own.
@@ -808,6 +854,12 @@ fn copy_table_level(
                 child[i].set_addr(src_frame.start_address(), entry.flags());
                 continue;
             }
+            if entry.flags().contains(SHARED_ANON_LEAF) {
+                // Shared anonymous memory stays shared: one more holder of the frame, no copy.
+                super::refs::share(src_frame)?;
+                child[i].set_addr(src_frame.start_address(), entry.flags());
+                continue;
+            }
             // Shared copy-on-write, as a present private page below (COW.md §3).
             super::refs::share(src_frame)?;
             let flags = cow_flags(entry.flags());
@@ -857,6 +909,13 @@ fn copy_table_level(
                 // shmdt/exit in either process decrements exactly once) lives in
                 // `fs::sysv_shm::inherit_attachments_for_fork`, called from `do_fork_from_current`
                 // once the child is actually in the process table.
+                child[i].set_frame(src_frame, entry.flags());
+                continue;
+            }
+            if entry.flags().contains(SHARED_ANON_LEAF) {
+                // A MAP_SHARED|MAP_ANON page: the same frame in both, one more reference, both
+                // writable as they were: the child's writes are the parent's, and the other way.
+                super::refs::share(src_frame)?;
                 child[i].set_frame(src_frame, entry.flags());
                 continue;
             }

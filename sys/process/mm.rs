@@ -299,6 +299,14 @@ pub fn try_fill_anon(fault_addr: u64, write: bool, exec: bool) -> Option<bool> {
     mapped
 }
 
+/// The running address space's level-4 table (CR3's), through the physical-memory window.
+fn current_l4() -> &'static mut x86_64::structures::paging::PageTable {
+    let (l4_frame, _) = x86_64::registers::control::Cr3::read();
+    // SAFETY: CR3's level-4 table is live and reachable through the physical-memory window, and
+    // nothing else touches page tables while a syscall runs (single core, interrupts masked).
+    unsafe { &mut *(memory::phys_mem_offset() + l4_frame.start_address().as_u64()).as_mut_ptr::<x86_64::structures::paging::PageTable>() }
+}
+
 /// The first touch of a file mapping's page that has no page-table entry at all (OxideBSD-doc
 /// `VMMAP.md` §5): a mapping made `PROT_NONE` maps nothing (`do_mmap_file_backed`), and `mprotect`
 /// granting access later only updates the map, so the page is made here from what the map records,
@@ -945,7 +953,7 @@ pub fn do_mmap(
             addr_hint,
         )
     } else {
-        do_mmap_anon(caller_pid, fixed_base, region_len, prot, addr_hint, shared || auto_lock)
+        do_mmap_anon(caller_pid, fixed_base, region_len, prot, addr_hint, shared || auto_lock, shared)
     };
 
     if auto_lock && result.is_ok() {
@@ -972,17 +980,18 @@ fn do_mmap_anon(
     prot: u64,
     hint: u64,
     eager: bool,
+    shared: bool,
 ) -> Result<u64, u64> {
     use super::vm_map::{PROT_ALL, VmEntry, VmKind};
     let base = reserve(caller_pid, fixed_base, hint, region_len, |end| {
-        VmEntry::new(end, map_prot(prot), PROT_ALL, false, VmKind::Anon)
+        VmEntry::new(end, map_prot(prot), PROT_ALL, shared, VmKind::Anon)
     })?;
     // Private memory is made at its first touch (`try_fill_anon`); a shared mapping, or one
     // `mlockall(MCL_FUTURE)` locks, now.
     if !eager {
         return Ok(base);
     }
-    let mapped = map_anon_pages(caller_pid, base, region_len, prot);
+    let mapped = map_anon_pages(caller_pid, base, region_len, prot, shared);
     if mapped.is_err() {
         // Frees what did get mapped, and the reservation.
         let _ = do_munmap(caller_pid, base, region_len);
@@ -991,10 +1000,12 @@ fn do_mmap_anon(
 }
 
 /// Makes the pages of a new anonymous mapping (allocated now, zeroed).
-fn map_anon_pages(caller_pid: Pid, base: u64, region_len: u64, prot: u64) -> Result<(), u64> {
-    if !prot_accessible(prot) {
+fn map_anon_pages(caller_pid: Pid, base: u64, region_len: u64, prot: u64, shared: bool) -> Result<(), u64> {
+    if !prot_accessible(prot) && !shared {
         // Real PROT_NONE: reserve the VA (already done above) but map nothing -- see this
-        // function's own doc comment.
+        // function's own doc comment. (A shared mapping is made whole whatever its protection:
+        // fork must find the frames to share, and a page made at a later touch would be each
+        // process's own.)
         return Ok(());
     }
 
@@ -1013,7 +1024,13 @@ fn map_anon_pages(caller_pid: Pid, base: u64, region_len: u64, prot: u64) -> Res
             .mapper(phys_offset)
     };
 
-    let leaf_flags = prot_leaf_flags(prot);
+    // A shared anonymous page: counted like a private one, shared writable across fork. A shared
+    // PROT_NONE mapping is made as a readable one and then taken to PROT_NONE below.
+    let none = !prot_accessible(prot);
+    let mut leaf_flags = prot_leaf_flags(if none { PROT_READ } else { prot });
+    if shared {
+        leaf_flags |= memory::address_space::SHARED_ANON_LEAF;
+    }
     // Always fully open, regardless of this call's own leaf flags -- see `do_mprotect`'s own doc
     // comment: a later `mprotect()` widening just the leaf (e.g. a real `PROT_READ`-only region
     // upgraded to add `PROT_WRITE`) must not find an intermediate P2/P3/P4 entry this same region
@@ -1040,6 +1057,12 @@ fn map_anon_pages(caller_pid: Pid, base: u64, region_len: u64, prot: u64) -> Res
             // for BSS).
             let frame_ptr = (phys_offset + frame.start_address().as_u64()).as_mut_ptr::<u8>();
             unsafe { core::ptr::write_bytes(frame_ptr, 0, 4096) };
+            if none && let Some(entry) = memory::address_space::leaf_entry(mapper.level_4_table_mut(), phys_offset, page.start_address()) {
+                // To PROT_NONE: not present, keeping its frame and flags (`PROT_NONE_LEAF`).
+                let flags = (entry.flags() - PageTableFlags::PRESENT) | memory::address_space::PROT_NONE_LEAF;
+                entry.set_addr(entry.addr(), flags);
+                x86_64::instructions::tlb::flush(page.start_address());
+            }
         }
         Ok(())
     })?;
@@ -1630,7 +1653,11 @@ pub fn do_munmap(caller_pid: Pid, addr: u64, len: u64) -> Result<u64, u64> {
     else {
         return Err(EINVAL);
     };
-    if VirtAddr::try_new(addr).is_err() || VirtAddr::try_new(end_addr_inclusive).is_err() {
+    // The whole range must lie in the user range, not just have canonical ends: `[user address,
+    // kernel address]` has two canonical ends and the non-canonical hole between them, and the
+    // page-by-page walk below steps across it (`VirtAddr`'s addition panics there: any program could
+    // reboot the machine with `munmap(user_addr, 0xffffc10000000000)`).
+    if addr < crate::memory::usercopy::VM_MINUSER || end_addr_inclusive >= crate::memory::usercopy::VM_MAXUSER {
         return Err(EINVAL);
     }
     let phys_offset = memory::phys_mem_offset();
@@ -1664,9 +1691,6 @@ pub fn do_munmap(caller_pid: Pid, addr: u64, len: u64) -> Result<u64, u64> {
             .expect("mm: caller has no address space")
             .mapper(phys_offset)
     };
-    let start_page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
-    let end_page = Page::<Size4KiB>::containing_address(VirtAddr::new(end_addr_inclusive));
-
     // Real x86 hardware DIRTY-bit check, read *before* unmapping (Mapper::unmap removes the PTE
     // entirely, so this has to happen first) -- lets writeback_region below skip real work
     // entirely for a mapping that was never actually written through, not just a writable one.
@@ -1677,15 +1701,28 @@ pub fn do_munmap(caller_pid: Pid, addr: u64, len: u64) -> Result<u64, u64> {
     // `cargo run`), unconditional writeback meant 100,000 real, individually-polled-PIO ATA writes
     // -- easily enough to blow past `t0`'s own 40s timeout on real hardware/QEMU-TCG timing, even
     // though not one byte was ever actually modified.
-    let any_dirty = file_region_idx.is_some()
-        && Page::range_inclusive(start_page, end_page).any(|page| {
-            matches!(
-                mapper.translate(page.start_address()),
+    // Only the pages that exist are visited (`next_leaf`): the range is the caller's, and may be
+    // mostly nothing.
+    let end_exclusive = end_addr_inclusive + 1;
+    let mut any_dirty = false;
+    if file_region_idx.is_some() {
+        let mut cursor = addr;
+        while let Some(va) = memory::address_space::next_leaf(mapper.level_4_table_mut(), phys_offset, cursor, end_exclusive) {
+            cursor = va + 4096;
+            if matches!(
+                mapper.translate(VirtAddr::new(va)),
                 TranslateResult::Mapped { flags, .. } if flags.contains(PageTableFlags::DIRTY)
-            )
-        });
+            ) {
+                any_dirty = true;
+                break;
+            }
+        }
+    }
 
-    for page in Page::range_inclusive(start_page, end_page) {
+    let mut cursor = addr;
+    while let Some(va) = memory::address_space::next_leaf(mapper.level_4_table_mut(), phys_offset, cursor, end_exclusive) {
+        cursor = va + 4096;
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
         // Real hardening, not just tidiness: a kernel-only (non-USER_ACCESSIBLE) mapping is always
         // a *shared*, kernel-half PML4/PDPT/PD entry aliased into every address space by reference
         // (see `memory::address_space::copy_table_level`'s own doc comment) -- `Mapper::unmap`
@@ -1950,7 +1987,12 @@ pub fn do_mprotect(caller_pid: Pid, addr: u64, len: u64, prot: u64) -> Result<u6
     // Page cache pages not filled yet are filled first, as a touch would, so the new permissions
     // apply to a real page (DEMANDPAGE.md): left as they were, a page made PROT_NONE would fill and
     // become readable at its first touch. Before any lock: a fill may sleep on the disk.
-    for va in (addr..=end_inclusive).step_by(4096) {
+    // Only the pages that exist are visited (`next_leaf`): the range is the caller's, and may be
+    // mostly nothing.
+    let end_exclusive = end_inclusive + 1;
+    let mut cursor = addr;
+    while let Some(va) = memory::address_space::next_leaf(current_l4(), memory::phys_mem_offset(), cursor, end_exclusive) {
+        cursor = va + 4096;
         if let Some(FileFill::NoMemory) = try_fill_file_page(va, true) {
             return Err(ENOMEM);
         }
@@ -1969,11 +2011,12 @@ pub fn do_mprotect(caller_pid: Pid, addr: u64, len: u64, prot: u64) -> Result<u6
             .expect("mm: caller has no address space")
             .mapper(phys_offset)
     };
-    let start_page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
-    let end_page = Page::<Size4KiB>::containing_address(VirtAddr::new(end_inclusive));
     // The checks, before anything changes (this function's doc comment).
     let mut shared_written = false;
-    for page in Page::range_inclusive(start_page, end_page) {
+    let mut cursor = addr;
+    while let Some(va) = memory::address_space::next_leaf(mapper.level_4_table_mut(), phys_offset, cursor, end_exclusive) {
+        cursor = va + 4096;
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
         let entry = memory::address_space::leaf_entry(mapper.level_4_table_mut(), phys_offset, page.start_address());
         let Some(entry) = entry.filter(|e| !e.is_unused()) else {
             continue; // in a mapping (checked above), not made yet
@@ -2005,7 +2048,10 @@ pub fn do_mprotect(caller_pid: Pid, addr: u64, len: u64, prot: u64) -> Result<u6
         }
     }
     with_frame_allocator(|fa| -> Result<(), u64> {
-        for page in Page::range_inclusive(start_page, end_page) {
+        let mut cursor = addr;
+        while let Some(next) = memory::address_space::next_leaf(mapper.level_4_table_mut(), phys_offset, cursor, end_exclusive) {
+            cursor = next + 4096;
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(next));
             let va = page.start_address();
             // A PROT_NONE page (`PROT_NONE_LEAF`) comes back present, with the flags it had,
             // before the permissions below are applied; one staying PROT_NONE is left alone.
@@ -2035,7 +2081,9 @@ pub fn do_mprotect(caller_pid: Pid, addr: u64, len: u64, prot: u64) -> Result<u6
                     let mut new_flags = (old_flags & !prot_bits) | (leaf_flags & prot_bits);
                     // A private page fork still shares (COW.md §5.2): writable means copy on
                     // write; read-only drops the copy-on-write intent. Unshared, it's plain.
-                    if !old_flags.contains(memory::address_space::SHARED_LEAF) {
+                    if !old_flags.contains(memory::address_space::SHARED_LEAF)
+                        && !old_flags.contains(memory::address_space::SHARED_ANON_LEAF)
+                    {
                         new_flags -= memory::address_space::COW_LEAF;
                         if new_flags.contains(PageTableFlags::WRITABLE) && !matches!(old_frame, x86_64::structures::paging::mapper::MappedFrame::Size4KiB(f) if memory::refs::sole_owner(f))
                         {
@@ -2091,7 +2139,8 @@ fn range_fully_mapped(caller_pid: Pid, addr: u64, len: u64) -> bool {
     let Some(end_inclusive) = addr.checked_add(len).and_then(|e| e.checked_sub(1)) else {
         return false;
     };
-    if VirtAddr::try_new(addr).is_err() || VirtAddr::try_new(end_inclusive).is_err() {
+    // In the user range, whole: canonical ends are not enough (see `do_munmap`).
+    if addr < crate::memory::usercopy::VM_MINUSER || end_inclusive >= crate::memory::usercopy::VM_MAXUSER {
         return false;
     }
     let phys_offset = memory::phys_mem_offset();
@@ -2130,16 +2179,35 @@ pub fn do_mlock(caller_pid: Pid, addr: u64, len: u64) -> Result<u64, u64> {
     if len == 0 {
         return Ok(0);
     }
+    // The range is checked before any page is touched: the walk below is a page at a time, with
+    // interrupts masked for the whole call, so a range that is mostly nothing (`mlock(p, 1 << 46)`)
+    // would hold the CPU for hours. In the user range, covered whole by the process's mappings (the
+    // map, not the page tables: proportional to its entries), and no larger than there is memory
+    // to lock.
+    let Some(end) = addr.checked_add(len) else {
+        return Err(ENOMEM);
+    };
+    if addr < crate::memory::usercopy::VM_MINUSER
+        || end > crate::memory::usercopy::VM_MAXUSER
+        || len > memory::usable_ram_bytes()
+    {
+        return Err(ENOMEM);
+    }
+    let covered = PROCESS_TABLE
+        .lock()
+        .get(&caller_pid)
+        .is_some_and(|me| me.vm().map.covered(addr & !0xfff, end.next_multiple_of(4096)));
+    if !covered {
+        return Err(ENOMEM);
+    }
     // Locked pages are resident: page cache pages and anonymous memory not made yet are made now
     // (DEMANDPAGE.md, VMMAP.md §5.2).
-    if let Some(end) = addr.checked_add(len) {
-        for va in (addr & !0xfff..end).step_by(4096) {
-            if let Some(FileFill::NoMemory) = try_fill_file_page(va, true) {
-                return Err(crate::syscall::EAGAIN);
-            }
+    for va in (addr & !0xfff..end).step_by(4096) {
+        if let Some(FileFill::NoMemory) = try_fill_file_page(va, true) {
+            return Err(crate::syscall::EAGAIN);
         }
-        fill_anon_range(addr, end)?;
     }
+    fill_anon_range(addr, end)?;
     if range_fully_mapped(caller_pid, addr, len) {
         Ok(0)
     } else {
