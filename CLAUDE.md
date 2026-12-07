@@ -354,6 +354,8 @@ log `unrecognized syscall number N` and return `ENOSYS`.
 
 ## Signals, ttys, time
 
+- Saved signal contexts are kernel-held (`Process::signal_stack`, capped): GPRs, FPU/SSE state. A new
+  piece of machine state a handler can change must be saved there too, never trusted from user memory.
 - Signals `1..=64`; `32..=34` are valid kernel-side. Delivery at syscall exit and from
   `sigreturn` (chaining). Faults deliver via `force_fault_signal` (ignores the blocked mask) and
   the trampoline at `0x1FFF_FFFF_F000` + `SYS_FAULT_PUMP`. Ring-0 faults reboot.

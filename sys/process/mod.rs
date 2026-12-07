@@ -701,6 +701,10 @@ impl KernelStack {
 /// signal-stack design this backs.
 #[derive(Clone, Copy)]
 pub(crate) struct SignalStackFrame {
+    /// The interrupted context's x87 and SSE state, which the handler starts without and
+    /// `sigreturn` puts back. Kept here, not on the user stack: `FXRSTOR` of a forged image
+    /// could fault in ring 0.
+    pub(crate) fpu: crate::cpu::fpu::FxSaveArea,
     /// The interrupted context to resume into once this entry is popped (`sigreturn`) — either
     /// the original pre-signal userspace state, or (for a chained delivery) the state the *next
     /// outer* handler was itself about to resume into.

@@ -1320,6 +1320,10 @@ pub(crate) fn take_deliverable_signal(pid: Pid, chained: bool) -> Option<SignalD
     }
 }
 
+/// How many signal contexts a thread keeps: handlers nested deeper than this, or this many left by
+/// `siglongjmp`, lose the oldest.
+const SIGNAL_STACK_MAX: usize = 64;
+
 /// Snapshots `saved` (the frame the interrupted syscall was about to resume into) and grows
 /// `blocked_signals` by `mask_to_add` for the handler's own duration — called by
 /// `deliver_pending_signal` right before it redirects the live frame into the handler itself.
@@ -1344,7 +1348,21 @@ pub(crate) fn stash_signal_context(
     };
     let old_mask = proc.blocked_signals;
     proc.blocked_signals |= mask_to_add;
+    // A handler left by siglongjmp never returns: forget the oldest entry rather than grow
+    // without bound.
+    if proc.signal_stack.len() >= SIGNAL_STACK_MAX {
+        proc.signal_stack.remove(0);
+    }
+    // The live state is the interrupted code's (the kernel uses no FPU or SSE registers, and a
+    // context switch preserves them). The handler gets the reset state, as on other Unixes.
+    let mut fpu = crate::cpu::fpu::clean_state();
+    // SAFETY: `fpu` is a local, aligned, writable area; `clean_state` is a legal image.
+    unsafe {
+        crate::cpu::fpu::save(&mut fpu);
+        crate::cpu::fpu::restore(&crate::cpu::fpu::clean_state());
+    }
     proc.signal_stack.push(SignalStackFrame {
+        fpu,
         saved,
         blocked_before: old_mask,
         used_altstack,
@@ -1374,6 +1392,8 @@ pub(crate) fn take_signal_saved_frame(pid: Pid) -> Option<(SyscallFrame, u64)> {
     let mut table = PROCESS_TABLE.lock();
     let proc = table.get_mut(&pid)?;
     let entry = proc.signal_stack.pop()?;
+    // SAFETY: the image `FXSAVE` wrote into this kernel-held entry at delivery.
+    unsafe { crate::cpu::fpu::restore(&entry.fpu) };
     proc.blocked_signals = entry.blocked_before;
     if entry.used_altstack {
         proc.on_altstack = false;

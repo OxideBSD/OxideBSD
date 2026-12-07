@@ -171,6 +171,8 @@ unsafe extern "C" {
 }
 
 static HANDLER_RAN: AtomicBool = AtomicBool::new(false);
+/// MXCSR as the handler found it.
+static HANDLER_MXCSR: AtomicU64 = AtomicU64::new(0);
 static HANDLER_SIGNUM: AtomicI64 = AtomicI64::new(-1);
 static HANDLER_SI_SIGNO: AtomicI32 = AtomicI32::new(-1);
 static HANDLER_SI_CODE: AtomicI32 = AtomicI32::new(-1);
@@ -182,6 +184,7 @@ static HANDLER_UC_SIGMASK0: AtomicU64 = AtomicU64::new(u64::MAX);
 /// into global statics rather than returning a value, since this is invoked by the kernel jumping
 /// straight into it (via the constructed stack frame), not called from this crate's own Rust code.
 extern "C" fn signal_handler(signum: i64, siginfo: *const RawSiginfo, ucontext: *const RawUcontext) {
+    clobber_fpu();
     HANDLER_SIGNUM.store(signum, Ordering::SeqCst);
     if !siginfo.is_null() {
         // SAFETY: the kernel promises this points at a real, fully-initialized RawSiginfo for the
@@ -197,6 +200,92 @@ extern "C" fn signal_handler(signum: i64, siginfo: *const RawSiginfo, ucontext: 
         HANDLER_UC_SIGMASK0.store(uc.uc_sigmask[0], Ordering::SeqCst);
     }
     HANDLER_RAN.store(true, Ordering::SeqCst);
+}
+
+/// Overwrites the SSE and x87 state `fpu_survives_a_handler` set, as any handler that formats a
+/// float or copies a structure may. Nothing else in this no-SSE crate holds a value there.
+fn clobber_fpu() {
+    let mxcsr: u32 = 0x7f80; // round toward zero
+    let fcw: u16 = 0x0f7f;
+    let mut found: u32 = 0;
+    // SAFETY: valid control values read from locals; XMM registers are unused by this crate.
+    unsafe {
+        asm!(
+            "stmxcsr [{found}]",
+            "pxor xmm0, xmm0",
+            "pxor xmm15, xmm15",
+            "ldmxcsr [{mxcsr}]",
+            "fldcw [{fcw}]",
+            mxcsr = in(reg) &mxcsr,
+            fcw = in(reg) &fcw,
+            found = in(reg) &mut found,
+            options(nostack),
+        );
+    }
+    HANDLER_MXCSR.store(found as u64, Ordering::SeqCst);
+}
+
+/// A signal handler must not change the interrupted code's floating point state: sets XMM0,
+/// XMM15, MXCSR and the x87 control word, has a signal delivered at the very `syscall` between
+/// setting and reading them, and compares.
+fn fpu_survives_a_handler(pid: u64) -> bool {
+    const A: u64 = 0x1122_3344_5566_7788;
+    const B: u64 = 0x99aa_bbcc_ddee_ff00;
+    let mxcsr: u32 = 0x3f80; // round down
+    let fcw: u16 = 0x077f;
+    let (a, b): (u64, u64);
+    let mut mxcsr_after: u32 = 0;
+    let mut fcw_after: u16 = 0;
+    // SAFETY: the registers named are set and read inside this block; the pointers are locals.
+    unsafe {
+        asm!(
+            "movq xmm0, {set_a}",
+            "movq xmm15, {set_b}",
+            "ldmxcsr [{mxcsr}]",
+            "fldcw [{fcw}]",
+            "syscall",
+            "movq {a}, xmm0",
+            "movq {b}, xmm15",
+            "stmxcsr [{mxcsr_after}]",
+            "fnstcw [{fcw_after}]",
+            set_a = in(reg) A,
+            set_b = in(reg) B,
+            mxcsr = in(reg) &mxcsr,
+            fcw = in(reg) &fcw,
+            mxcsr_after = in(reg) &mut mxcsr_after,
+            fcw_after = in(reg) &mut fcw_after,
+            a = out(reg) a,
+            b = out(reg) b,
+            inlateout("rax") SYS_TKILL => _,
+            in("rdi") pid,
+            in("rsi") SIGUSR1,
+            in("rdx") 0u64,
+            // Not `lateout`: `syscall` overwrites them before the instructions after it read
+            // their operands.
+            out("rcx") _,
+            out("r11") _,
+        );
+    }
+    let mut ok = true;
+    if HANDLER_MXCSR.load(Ordering::SeqCst) != 0x1f80 {
+        write_bytes(b"sa-siginfo-syscall-smoke: the handler didn't start with the reset FPU state\n");
+        ok = false;
+    }
+    // The low 6 bits of MXCSR are sticky status flags.
+    for (what, same) in [
+        (&b"XMM0"[..], a == A),
+        (&b"XMM15"[..], b == B),
+        (&b"MXCSR"[..], mxcsr_after & !0x3f == mxcsr),
+        (&b"the x87 control word"[..], fcw_after == fcw),
+    ] {
+        if !same {
+            write_bytes(b"sa-siginfo-syscall-smoke: a handler changed the interrupted code's ");
+            write_bytes(what);
+            write_bytes(b"\n");
+            ok = false;
+        }
+    }
+    ok
 }
 
 #[unsafe(no_mangle)]
@@ -275,6 +364,10 @@ pub extern "C" fn _start() -> ! {
     }
     if pending & (1 << (SIGUSR1 - 1)) != 0 {
         write_bytes(b"sa-siginfo-syscall-smoke: SIGUSR1 still pending after delivery\n");
+        test_exit(false);
+    }
+
+    if !fpu_survives_a_handler(pid) {
         test_exit(false);
     }
 
