@@ -49,7 +49,7 @@ required -- probe it and keep a fallback.
   native PIE utilities over `lib/oxlibc`; on-target Clang/LLVM, bmake, ninja, ncurses, nano, nvi;
   a real `x86_64-unknown-oxidebsd` Rust `std` target. Layout: `hier(7)` (`share/man/man7/hier.7`).
 
-**Known deliberate gaps**: no pointer validation in `sys_read`/`sys_write`, no module unload, no
+**Known deliberate gaps**: no module unload, no
 kernel-mode preemption, no IPv6, static interfaces (no ifconfig/route), no SMP,
 no IOAPIC/MSI. Architecture decisions for unbuilt subsystems haven't been made: discuss with the
 user before large structural commitments.
@@ -116,6 +116,12 @@ No libtest. Tests boot in QEMU and report through `isa-debug-exit` (`sys/qemu.rs
   COM1 (`ttyv0`'s input under `-D`) once the guest prints `serial input: ready`; or QEMU monitor
   `sendkey`/`screendump` over `OXIDEBSD_QEMU_MONITOR`, or `scripts/qemu_sendkeys.py`. Only credential prompts and
   restart/reboot/poweroff persistence stay manual; hand those to the user.
+- **Fuzzers** (`tests/net_fuzz_syscall_smoke.rs`, `tests/syscall_fuzz_smoke.rs`, each with a `regress/*` child):
+  fixed seeds, every call printed before it is made, kernel canaries for writes through user pointers
+  (`SYS_TEST_FUZZ`). `syscall_fuzz_smoke` also has a hostile-pointer sweep of every syscall number.
+  `tools/fuzz_page_history.py` (what a trace did to one page), `tools/sample_rip.py` (where a hung
+  guest is, via `OXIDEBSD_QEMU_MONITOR`). A hang the watchdog can't report is a guest idle with every
+  process asleep, or one masked loop: sample `RIP` before guessing.
 - **POSIX pilot** (`tests/posix_conformance_smoke.rs`, full Open POSIX Test Suite) is the main
   regression and bug-finding check; its pass rate is not a conformance measure. Run with `scripts/run_posix_pilot_supervised.sh [--reset]`.
   `POSIX_PILOT_CANARY_ONLY=1` runs the curated regression subset. When the supervisor excludes a
@@ -255,6 +261,10 @@ log `unrecognized syscall number N` and return `ENOSYS`.
 - No automatic stack switch on `SYSCALL`: `gdt::CURRENT_RSP0` names the current kernel stack.
 - **`SYSRETQ` takes `RIP` from `RCX` at execution time**: any async redirect of a ring-3 frame
   must restore `RCX`/`R11` through the two-stage trampoline, not clobber them.
+- **A call that takes a caller-chosen range** (`munmap`, `mprotect`, `mlock`, file sizes) checks it
+  against `[VM_MINUSER, VM_MAXUSER)` first (canonical ends are not enough: the hole between them
+  panics `VirtAddr`) and visits only what exists (`address_space::next_leaf`, the map, block
+  pointers), never every page or block of it: the range may be 100 TiB.
 - **Interrupts are masked for a whole syscall (`SFMASK`).** Inside a syscall: never `hlt()`,
   never gate on `ticks()` (frozen); bound busy-waits with `sys/cpu/tsc.rs` and `spin_loop()`.
   Anything waiting on an interrupt-driven event (tty input, IRQ-woken devices) must block via the
