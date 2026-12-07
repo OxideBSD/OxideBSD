@@ -59,6 +59,7 @@ const STEP_TICKS: u64 = 10;
 const STEP_RST: u64 = 11;
 const STEP_STRAY: u64 = 12;
 const STEP_SYNC: u64 = 13;
+const STEP_TIMERS: u64 = 14;
 const UDP_PORTS: [u16; 3] = [7100, 7101, 7102];
 const LISTEN_PORT: u16 = 7103;
 
@@ -92,12 +93,27 @@ static LAST: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
 /// The last frame the stack transmitted.
 static LAST_TX: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
+/// For `timer_probe`: the peer port watched, our next sequence number on that connection, and what
+/// has been sent to it (bit 0 a reset, bit 1 a keepalive probe).
+static WATCH_PORT: AtomicU64 = AtomicU64::new(0);
+static WATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+static WATCH_SEEN: AtomicU64 = AtomicU64::new(0);
+
 struct FuzzNic;
 
 impl NicDriver for FuzzNic {
     fn send(&mut self, frame: &[u8]) -> Result<(), NicError> {
         TX_FRAMES.fetch_add(1, Ordering::Relaxed);
         *LAST_TX.lock() = frame.to_vec();
+        // Ethernet (14) + IPv4 without options (20), then the TCP header.
+        if frame.len() >= 54 && frame[23] == 6 && u16::from_be_bytes([frame[36], frame[37]]) as u64 == WATCH_PORT.load(Ordering::Relaxed) {
+            let (seq, flags) = (u32::from_be_bytes([frame[38], frame[39], frame[40], frame[41]]), frame[47]);
+            if flags & FLAG_RST != 0 {
+                WATCH_SEEN.fetch_or(1, Ordering::Relaxed);
+            } else if flags == FLAG_ACK && seq as u64 == WATCH_SEQ.load(Ordering::Relaxed).wrapping_sub(1) {
+                WATCH_SEEN.fetch_or(2, Ordering::Relaxed);
+            }
+        }
         if let Err(why) = check_tx(frame) {
             if TX_BAD.fetch_add(1, Ordering::Relaxed) < 6 {
                 serial_println!("net-fuzz: INVALID TRANSMITTED FRAME ({})", why);
@@ -967,6 +983,53 @@ fn sync_probe(kind: u64) -> i64 {
     (alive && acked) as i64
 }
 
+/// The connection `timer_probe`'s setup made, for its later checks.
+static TIMED: Mutex<Option<Conn>> = Mutex::new(None);
+
+/// The TCP timers, in steps the child drives, since time passes only between its system calls.
+/// 0: shorten the timers and finish a handshake nobody will accept. 1: finish one the child will
+/// accept. 2: is the connection of 0 or 1 still there? 3: what has been sent to it since the last
+/// forgetting (bit 0 a reset, bit 1 a keepalive probe). 4: the peer sends a keepalive probe of its
+/// own: 1 if it is answered. 5: forget what was sent.
+fn timer_probe(kind: u64) -> i64 {
+    seed_arp();
+    match kind {
+        0 | 1 => {
+            tcp::debug_set_timers(50, 100, 20);
+            let saved = *CONN.lock();
+            if establish() != 0 {
+                return -1;
+            }
+            let made = CONN.lock().unwrap();
+            *TIMED.lock() = Some(made);
+            *CONN.lock() = saved;
+            WATCH_PORT.store(made.peer_port as u64, Ordering::Relaxed);
+            WATCH_SEQ.store(tcp::debug_send_next(made.fd).unwrap_or(0) as u64, Ordering::Relaxed);
+            WATCH_SEEN.store(0, Ordering::Relaxed);
+            0
+        }
+        2 => {
+            let c = TIMED.lock().unwrap();
+            tcp::debug_connection_for(LISTEN_PORT, PEER_IP, c.peer_port).is_some() as i64
+        }
+        3 => WATCH_SEEN.load(Ordering::Relaxed) as i64,
+        4 => {
+            let c = TIMED.lock().unwrap();
+            let our_seq = tcp::debug_send_next(c.fd).unwrap_or(0);
+            let seg = tcp_segment(PEER_IP, ipv4::GUEST_IP, c.peer_port, LISTEN_PORT, c.peer_next.wrapping_sub(1), our_seq, FLAG_ACK, 8192, &[], &[], Sum::Valid);
+            let ip = ip_packet(PEER_IP, ipv4::GUEST_IP, 6, &seg, &IpOpts::default());
+            LAST_TX.lock().clear();
+            deliver(eth_frame(OUR_MAC, PEER_MAC, 0x0800, &ip));
+            let tx = LAST_TX.lock();
+            (tx.len() >= 14 + 20 + 20 && tx[14 + 9] == 6 && tx[34 + 13] == FLAG_ACK) as i64
+        }
+        _ => {
+            WATCH_SEEN.store(0, Ordering::Relaxed);
+            0
+        }
+    }
+}
+
 /// `n` SYNs to the listener from as many distinct sources: a SYN flood. How many KiB the kernel
 /// heap grew by (the stack should bound what a half-open connection can cost it).
 fn syn_flood(n: u64) -> i64 {
@@ -1002,6 +1065,7 @@ extern "C" fn net_fuzz_handler(step: u64, a1: u64, a2: u64, _a3: u64) -> i64 {
         STEP_RST => rst_probe(a1 as u32, a2 != 0),
         STEP_STRAY => stray_probe(a1),
         STEP_SYNC => sync_probe(a1),
+        STEP_TIMERS => timer_probe(a1),
         STEP_POLL => {
             oxidebsd::net::poll();
             0

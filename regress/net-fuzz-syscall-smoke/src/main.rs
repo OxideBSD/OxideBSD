@@ -28,6 +28,7 @@ const SYS_LISTEN: u64 = 146;
 const SYS_ACCEPT: u64 = 147;
 const SYS_FCNTL: u64 = 151;
 const SYS_GETSOCKNAME: u64 = 559;
+const SYS_SETSOCKOPT: u64 = 580;
 /// Test-only; see this file's module doc comment.
 const SYS_TEST_NET_FUZZ: u64 = 9996;
 const SYS_TEST_EXIT: u64 = 9999;
@@ -57,6 +58,7 @@ const STEP_TICKS: u64 = 10;
 const STEP_RST: u64 = 11;
 const STEP_STRAY: u64 = 12;
 const STEP_SYNC: u64 = 13;
+const STEP_TIMERS: u64 = 14;
 
 /// Rounds of fuzzing, and frames per round. Fixed seeds (`SEED_BASE + round`), so a run repeats
 /// exactly.
@@ -282,6 +284,70 @@ fn establish(lst: u64) -> Option<u64> {
         spin_loop();
     }
     None
+}
+
+/// Lets `ticks` timer ticks pass, running the network stack meanwhile.
+fn pass_ticks(ticks: u64) {
+    let start = step(STEP_TICKS, 0, 0, 0).unwrap_or(0);
+    while step(STEP_TICKS, 0, 0, 0).unwrap_or(0) < start + ticks {
+        for _ in 0..10_000 {
+            spin_loop();
+        }
+        let _ = step(STEP_POLL, 0, 0, 0);
+    }
+}
+
+/// A connection nobody accepts is reset after its time, so finished handshakes can't hold a
+/// listener's queue full for good; `SO_KEEPALIVE` probes an idle peer and gives up on a silent one;
+/// and a peer's probe is answered. The kernel half shortens the timers: accept queue 50 ticks, idle
+/// 100, probe interval 20.
+fn tcp_timers(lst: u64) {
+    let timers = |kind: u64| step(STEP_TIMERS, kind, 0, 0).unwrap_or_else(|_| fail(b"timer probe step"));
+    let check = |ok: bool, what: &[u8]| {
+        write_bytes(b"net-fuzz: probe: ");
+        write_bytes(what);
+        write_bytes(if ok { b": yes\n" } else { b": NO -- WRONG\n" });
+        if !ok {
+            fail(b"a TCP timer behaved wrongly (see above)");
+        }
+    };
+    while let Some(fd) = accept(lst) {
+        close(fd);
+    }
+
+    timers(0);
+    check(timers(2) == 1, b"an unaccepted connection is there at first");
+    timers(5);
+    pass_ticks(150);
+    check(timers(2) == 0, b"left unaccepted it is gone after its time");
+    check(timers(3) & 1 != 0, b"and its peer was sent a reset");
+    check(accept(lst).is_none(), b"and accept finds nothing");
+
+    timers(1);
+    let Some(fd) = accept(lst) else { fail(b"accept for the keepalive probe") };
+    check(timers(4) == 1, b"a peer's keepalive probe is answered");
+    pass_ticks(400);
+    check(timers(2) == 1, b"an idle connection without SO_KEEPALIVE stays");
+    let on: u32 = 1;
+    // The call's argument block: level SOL_SOCKET, name SO_KEEPALIVE, value, length.
+    let args: [u64; 4] = [1, 9, &on as *const u32 as u64, 4];
+    if unsafe { syscall(SYS_SETSOCKOPT, fd, args.as_ptr() as u64, 0) }.is_err() {
+        fail(b"setsockopt SO_KEEPALIVE");
+    }
+    timers(5);
+    // Its idle time (re-armed while the option was off) and one probe.
+    let mut probed = false;
+    for _ in 0..30 {
+        pass_ticks(10);
+        if timers(3) & 2 != 0 {
+            probed = true;
+            break;
+        }
+    }
+    check(probed, b"with it, an idle peer is probed");
+    pass_ticks(400);
+    check(timers(2) == 0, b"and given up on when it never answers");
+    close(fd);
 }
 
 #[unsafe(no_mangle)]
@@ -612,6 +678,8 @@ pub extern "C" fn _start() -> ! {
         fail(b"no connection for the send-buffer probe");
     }
 
+
+    tcp_timers(lst);
 
     let Some(fd) = establish(lst) else {
         fail(b"no clean TCP handshake after the fuzz");

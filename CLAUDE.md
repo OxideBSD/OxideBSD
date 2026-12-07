@@ -471,7 +471,8 @@ log `unrecognized syscall number N` and return `ENOSYS`.
   call); file systems load through `kernel_main::load_file_systems` (oxfs, procfs, devfs, tmpfs,
   nullfs), as at boot, never one by one. `/dev/shm` is a tmpfs from `/etc/fstab`; a test using it calls
   `kernel_main::mount_shm_for_tests`.
-- TCP is stop-and-wait, fixed MSS.
+- TCP is stop-and-wait, fixed MSS. An unaccepted connection is reset after 60 s; `SO_KEEPALIVE` works
+  (FreeBSD's times).
 
 ## USB (`sys/drivers/usb/`)
 

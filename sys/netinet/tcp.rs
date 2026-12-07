@@ -17,6 +17,8 @@ use alloc::vec::Vec;
 
 use spin::Mutex;
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use super::ipv4::{self, Ipv4Addr};
 use crate::net::ifnet;
 use crate::kern::uipc_socket::{EINPROGRESS, EOPNOTSUPP, Protocol, Received, SockAddr};
@@ -44,6 +46,23 @@ const ACCEPT_BACKLOG_MAX: usize = 128;
 /// are the way to serve a legitimate client during a flood.)
 const HALF_OPEN_PER_LISTENER: usize = 128;
 const HALF_OPEN_MAX: usize = 1024;
+
+/// A connection whose handshake finished but which no `accept` has taken is reset after this long
+/// (60 s). Nothing the peer sends extends it: otherwise finished handshakes, cheap to make from a
+/// real address, could hold a listener's queue full for good.
+static ACCEPT_QUEUE_TICKS: AtomicU64 = AtomicU64::new(60 * 100);
+/// `SO_KEEPALIVE` (FreeBSD's `keepidle`, `keepintvl` and `keepcnt`): after 2 h with nothing heard, a
+/// probe every 75 s, and after 8 unanswered the connection ends with `ETIMEDOUT`.
+static KEEP_IDLE_TICKS: AtomicU64 = AtomicU64::new(7200 * 100);
+static KEEP_INTERVAL_TICKS: AtomicU64 = AtomicU64::new(75 * 100);
+const KEEP_COUNT: u32 = 8;
+
+/// For the network fuzz test, whose timers can't wait hours.
+pub fn debug_set_timers(accept_queue: u64, keep_idle: u64, keep_interval: u64) {
+    ACCEPT_QUEUE_TICKS.store(accept_queue, Ordering::Relaxed);
+    KEEP_IDLE_TICKS.store(keep_idle, Ordering::Relaxed);
+    KEEP_INTERVAL_TICKS.store(keep_interval, Ordering::Relaxed);
+}
 
 /// errno values are musl's (`bits/errno.h`), since they become userland's `errno` unchanged. All
 /// but `EAGAIN` used to be FreeBSD's.
@@ -92,6 +111,24 @@ struct Connection {
     /// A close or `shutdown(SHUT_WR)` asked for a FIN while data was still waiting to go out: the
     /// state to move to once it has, when `try_send` sends the FIN after the last of the data.
     fin_pending: Option<ConnState>,
+    /// In a listener's queue until then (`ACCEPT_QUEUE_TICKS`); `None` once accepted.
+    queued_deadline: Option<u64>,
+    /// When to look for `SO_KEEPALIVE`'s sake: set while established, put off by anything heard.
+    idle_deadline: Option<u64>,
+    /// Keepalive probes sent since the peer was last heard.
+    keep_probes: u32,
+}
+
+impl Connection {
+    fn timer_due(&self, now: u64) -> bool {
+        [self.retransmit_deadline, self.queued_deadline, self.idle_deadline].into_iter().flatten().any(|d| now >= d)
+    }
+
+    /// The connection is established, or the peer was just heard.
+    fn heard(&mut self) {
+        self.idle_deadline = Some(crate::cpu::interrupts::ticks() + KEEP_IDLE_TICKS.load(Ordering::Relaxed));
+        self.keep_probes = 0;
+    }
 }
 
 struct Listener {
@@ -417,27 +454,97 @@ fn send_fin_and_transition(real_fd: u64, next_state: ConnState) {
 /// Checks every connection's retransmission deadline, resending or giving up as needed. Called
 /// from `net::poll()`, which `net::softnet` runs on the timer tick a deadline passes.
 pub fn check_retransmits() {
-    for fd in due_retransmits() {
-        retransmit_or_give_up(fd);
+    let now = crate::cpu::interrupts::ticks();
+    for fd in due_timers() {
+        let (retransmit, queued, idle) = match STATE.lock().sockets.get(&fd) {
+            Some(TcpSocket::Connection(c)) => (
+                c.retransmit_deadline.is_some_and(|d| now >= d),
+                c.queued_deadline.is_some_and(|d| now >= d),
+                c.idle_deadline.is_some_and(|d| now >= d),
+            ),
+            _ => continue,
+        };
+        if queued {
+            expire_unaccepted(fd);
+            continue;
+        }
+        if retransmit {
+            retransmit_or_give_up(fd);
+        }
+        if idle {
+            keepalive(fd);
+        }
     }
 }
 
-/// Whether a connection has a retransmission due (`net::softnet`).
+/// A connection left in its listener's queue too long: reset and forgotten.
+fn expire_unaccepted(real_fd: u64) {
+    let reset = {
+        let mut state = STATE.lock();
+        for socket in state.sockets.values_mut() {
+            if let TcpSocket::Listener(l) = socket {
+                l.pending.retain(|&fd| fd != real_fd);
+            }
+        }
+        let reset = match state.sockets.get(&real_fd) {
+            Some(TcpSocket::Connection(c)) => Some((c.local_ip, c.local_port, c.remote_ip, c.remote_port, c.send_next, c.recv_next)),
+            _ => None,
+        };
+        teardown(&mut state, real_fd);
+        state.errors.remove(&real_fd);
+        reset
+    };
+    if let Some((lip, lport, rip, rport, seq, ack)) = reset {
+        let _ = send_segment(lip, lport, rip, rport, seq, ack, FLAG_RST | FLAG_ACK, 0, &[]);
+    }
+}
+
+/// Nothing heard for the idle time: with `SO_KEEPALIVE`, probe the peer (an old sequence number,
+/// which it must answer with an ACK), or end the connection after `KEEP_COUNT` of those.
+fn keepalive(real_fd: u64) {
+    // The socket layer's lock is never taken under `STATE`.
+    let wanted = crate::kern::uipc_socket::options(real_fd).is_some_and(|o| o.keepalive);
+    let now = crate::cpu::interrupts::ticks();
+    let probe = {
+        let mut state = STATE.lock();
+        let Some(TcpSocket::Connection(conn)) = state.sockets.get_mut(&real_fd) else {
+            return;
+        };
+        // Data in flight has the retransmission timer; without the option, look again later.
+        let idle = matches!(conn.state, ConnState::Established | ConnState::CloseWait) && conn.unacked_segment.is_none();
+        if !wanted || !idle {
+            conn.idle_deadline = Some(now + KEEP_IDLE_TICKS.load(Ordering::Relaxed));
+            return;
+        }
+        if conn.keep_probes >= KEEP_COUNT {
+            teardown(&mut state, real_fd);
+            state.errors.insert(real_fd, ETIMEDOUT);
+            return;
+        }
+        conn.keep_probes += 1;
+        conn.idle_deadline = Some(now + KEEP_INTERVAL_TICKS.load(Ordering::Relaxed));
+        (conn.local_ip, conn.local_port, conn.remote_ip, conn.remote_port, conn.send_next.wrapping_sub(1), conn.recv_next, window_for(conn.recv_buf.len()))
+    };
+    let (lip, lport, rip, rport, seq, ack, window) = probe;
+    let _ = send_segment(lip, lport, rip, rport, seq, ack, FLAG_ACK, window, &[]);
+}
+
+/// Whether a connection has a timer due (`net::softnet`).
 pub fn retransmit_due() -> bool {
     let now = crate::cpu::interrupts::ticks();
     STATE.lock().sockets.values().any(|sock| {
-        matches!(sock, TcpSocket::Connection(conn) if conn.retransmit_deadline.is_some_and(|d| now >= d))
+        matches!(sock, TcpSocket::Connection(conn) if conn.timer_due(now))
     })
 }
 
-fn due_retransmits() -> Vec<u64> {
+fn due_timers() -> Vec<u64> {
     let now = crate::cpu::interrupts::ticks();
     STATE
         .lock()
         .sockets
         .iter()
         .filter_map(|(&fd, sock)| match sock {
-            TcpSocket::Connection(conn) if conn.retransmit_deadline.is_some_and(|d| now >= d) => Some(fd),
+            TcpSocket::Connection(conn) if conn.timer_due(now) => Some(fd),
             _ => None,
         })
         .collect()
@@ -580,6 +687,9 @@ fn handle_new_syn(local_ip: Ipv4Addr, local_port: u16, remote_ip: Ipv4Addr, remo
         retransmit_count: 0,
         rd_shut: false,
         fin_pending: None,
+            queued_deadline: None,
+            idle_deadline: None,
+            keep_probes: 0,
     };
     {
         let mut state = STATE.lock();
@@ -697,6 +807,7 @@ fn handle_syn_sent(real_fd: u64, seq: u32, ack: u32, flags: u8) {
             conn.unacked_segment = None;
             conn.retransmit_deadline = None;
             conn.state = ConnState::Established;
+            conn.heard();
             Some((
                 conn.local_ip,
                 conn.local_port,
@@ -729,6 +840,8 @@ fn handle_syn_received(real_fd: u64, ack: u32, flags: u8) {
         conn.unacked_segment = None;
         conn.retransmit_deadline = None;
         conn.state = ConnState::Established;
+        conn.heard();
+        conn.queued_deadline = Some(crate::cpu::interrupts::ticks() + ACCEPT_QUEUE_TICKS.load(Ordering::Relaxed));
         conn.local_port
     };
     if let Some(&listener_fd) = state.listeners.get(&local_port)
@@ -744,6 +857,11 @@ fn process_established(real_fd: u64, seq: u32, ack: u32, flags: u8, data: &[u8])
         let Some(TcpSocket::Connection(conn)) = state.sockets.get_mut(&real_fd) else {
             return;
         };
+
+        // What the real peer could have sent counts as hearing it.
+        if flags & FLAG_SYN == 0 && (seq == conn.recv_next || seq == conn.recv_next.wrapping_sub(1)) {
+            conn.heard();
+        }
 
         // A SYN on a connection that exists is never a new connection (RFC 5961 section 4): it is
         // answered with an ACK saying what we expect, which a peer that rebooted answers with the
@@ -796,7 +914,10 @@ fn process_established(real_fd: u64, seq: u32, ack: u32, flags: u8, data: &[u8])
 
         // Data, or a FIN (one we just took, or one we already took and the peer sends again because
         // our ACK was lost), is answered; the ACK says what we expect next either way.
-        let should_ack = !data.is_empty() || flags & FLAG_FIN != 0;
+        // So is a keepalive probe (nothing, just behind what we expect), or the peer would give the
+        // connection up.
+        let probe = data.is_empty() && flags & FLAG_ACK != 0 && seq == conn.recv_next.wrapping_sub(1);
+        let should_ack = !data.is_empty() || flags & FLAG_FIN != 0 || probe;
         (
             should_ack,
             conn.local_ip,
@@ -978,6 +1099,9 @@ impl Protocol for Tcp {
             retransmit_count: 0,
             rd_shut: false,
             fin_pending: None,
+            queued_deadline: None,
+            idle_deadline: None,
+            keep_probes: 0,
         };
         {
             let mut state = STATE.lock();
@@ -1042,8 +1166,9 @@ impl Protocol for Tcp {
             None => return Err(EBADF as i64),
         };
         let conn_fd = conn_fd.ok_or(EAGAIN)?;
-        match STATE.lock().sockets.get(&conn_fd) {
+        match STATE.lock().sockets.get_mut(&conn_fd) {
             Some(TcpSocket::Connection(conn)) => {
+                conn.queued_deadline = None;
                 Ok((conn_fd, super::sockaddr_in(conn.remote_ip, conn.remote_port)))
             }
             _ => Err(ECONNREFUSED), // torn down (e.g. RST) between promotion and accept()

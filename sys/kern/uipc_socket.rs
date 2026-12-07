@@ -217,7 +217,7 @@ pub(crate) struct Options {
     rcvtimeo_ms: u64,
     sndtimeo_ms: u64,
     reuseaddr: bool,
-    keepalive: bool,
+    pub(crate) keepalive: bool,
     pub(crate) broadcast: bool,
     linger: Option<i32>,
     nosigpipe: bool,
