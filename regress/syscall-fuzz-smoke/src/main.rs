@@ -1255,6 +1255,98 @@ fn directed_sparse_file(_fds: (u64, u64, u64)) -> Option<&'static [u8]> {
     None
 }
 
+/// Mapping one page near the end of a large sparse file costs a few pages, not the file: the shared
+/// mapping cache once held every page from the file's start to the mapping's end, so a one-page
+/// `mmap` took gigabytes nothing was charged for, and the OOM killer shot bystanders.
+fn directed_far_shared_page(_fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    const SIZE: u64 = 1 << 31;
+    let fd = open(b"/tmp/syscall-fuzz-far.dat", O_RDWR | O_CREAT | O_TRUNC, 0o600).ok()?;
+    if unsafe { syscall(SYS_FTRUNCATE, fd, SIZE, 0) }.is_err() {
+        return Some(b"ftruncate failed");
+    }
+    let base = SCRATCH_BASE + 0xd0_0000;
+    let packed = (fd & 0xffff_ffff) | (SIZE - PAGE) << 32;
+    let before = mem_free_kib();
+    if unsafe { syscall4(SYS_MMAP, base, PAGE, PROT_READ | PROT_WRITE | (MAP_FIXED | MAP_SHARED) << 8, packed) } != Ok(base) {
+        return Some(b"could not map the last page");
+    }
+    let used = before.saturating_sub(mem_free_kib());
+    if used > 4096 {
+        write_num(used);
+        write_bytes(b" KiB for one page: ");
+        return Some(b"a one-page shared mapping took memory for the whole file");
+    }
+    unsafe { write_volatile(base as *mut u8, 0x5a) };
+    if unsafe { syscall(SYS_MUNMAP, base, PAGE, 0) }.is_err() {
+        return Some(b"munmap failed");
+    }
+    let mut b = [0u8; 1];
+    let _ = unsafe { syscall4(SYS_PREAD, fd, b.as_mut_ptr() as u64, 1, SIZE - PAGE) };
+    if b[0] != 0x5a {
+        return Some(b"the page's write did not reach the file");
+    }
+    close(fd);
+    None
+}
+
+/// A writable private mapping of a large sparse file succeeds or fails with an error: it once read
+/// the whole range into one kernel heap buffer.
+fn directed_large_private(_fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    const SIZE: u64 = 1 << 30;
+    let fd = open(b"/tmp/syscall-fuzz-large.dat", O_RDWR | O_CREAT | O_TRUNC, 0o600).ok()?;
+    if unsafe { syscall(SYS_FTRUNCATE, fd, SIZE, 0) }.is_err() {
+        return Some(b"ftruncate failed");
+    }
+    let base = 0x2100_0000_0000u64;
+    let packed = fd & 0xffff_ffff;
+    if unsafe { syscall4(SYS_MMAP, base, SIZE, PROT_READ | PROT_WRITE | (MAP_FIXED | MAP_PRIVATE) << 8, packed) } == Ok(base) {
+        if unsafe { read_volatile((base + SIZE - 1) as *const u8) } != 0 {
+            return Some(b"the hole did not read as zeros");
+        }
+        unsafe { write_volatile(base as *mut u8, 1) };
+        let _ = unsafe { syscall(SYS_MUNMAP, base, SIZE, 0) };
+    }
+    close(fd);
+    None
+}
+
+/// Writing a file someone maps keeps their old contents without turning its holes into memory: the
+/// page cache once read every page of the file at that write, so one mapped page of a large sparse
+/// file cost the whole file, charged to no process, and the OOM killer shot bystanders.
+fn directed_write_under_sparse_mapping(_fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    const SIZE: u64 = 256 << 20;
+    let fd = open(b"/tmp/syscall-fuzz-hole.dat", O_RDWR | O_CREAT | O_TRUNC, 0o600).ok()?;
+    let data = [0x31u8; 1];
+    if unsafe { syscall(SYS_FTRUNCATE, fd, SIZE, 0) }.is_err() || unsafe { syscall4(SYS_PWRITE, fd, data.as_ptr() as u64, 1, 0) }.is_err() {
+        return Some(b"making the file failed");
+    }
+    let base = SCRATCH_BASE + 0xe0_0000;
+    let packed = fd & 0xffff_ffff;
+    if unsafe { syscall4(SYS_MMAP, base, 4 * PAGE, PROT_READ | (MAP_FIXED | MAP_PRIVATE) << 8, packed) } != Ok(base) {
+        return Some(b"mmap failed");
+    }
+    let before = mem_free_kib();
+    // Into a page the mapping hasn't touched, which was a hole.
+    let new = [0x77u8; 1];
+    if unsafe { syscall4(SYS_PWRITE, fd, new.as_ptr() as u64, 1, 2 * PAGE) }.is_err() {
+        return Some(b"the write failed");
+    }
+    let used = before.saturating_sub(mem_free_kib());
+    if used > 4096 {
+        write_num(used);
+        write_bytes(b" KiB for a one-byte write: ");
+        return Some(b"a write under a mapping of a sparse file took memory for its holes");
+    }
+    if unsafe { read_volatile(base as *const u8) } != 0x31 {
+        return Some(b"the mapping lost the file's old data");
+    }
+    if unsafe { read_volatile((base + 2 * PAGE) as *const u8) } != 0 {
+        return Some(b"the mapping shows what was written after it into a hole");
+    }
+    close(fd);
+    None
+}
+
 /// `fallocate` (mode 0, as `posix_fallocate` calls it) allocates the range, extends a file that
 /// ends before it, and leaves what is there alone; any other mode is refused.
 fn directed_fallocate(_fds: (u64, u64, u64)) -> Option<&'static [u8]> {
@@ -1460,6 +1552,9 @@ pub extern "C" fn _start() -> ! {
     ok &= directed(b"ranges that run past the user range fail cleanly in every memory call", false, directed_straddling_ranges, fds);
     ok &= directed(b"files are sparse: growing is instant, holes read as zeros, cuts stay cut", false, directed_sparse_file, fds);
     ok &= directed(b"fallocate allocates, extends, keeps data, and refuses other modes", false, directed_fallocate, fds);
+    ok &= directed(b"one shared page far into a sparse file costs a few pages", false, directed_far_shared_page, fds);
+    ok &= directed(b"a writable private mapping of a large sparse file doesn't hurt the kernel", false, directed_large_private, fds);
+    ok &= directed(b"a write under a mapping of a sparse file costs a few pages", false, directed_write_under_sparse_mapping, fds);
     ok &= directed(b"a shared mapping of a whole file writes it at munmap", false, |f| directed_shared_write(false, f), fds);
     ok &= directed(b"a shared mapping of part of a file writes it at munmap", false, |f| directed_shared_write(true, f), fds);
     ok &= directed(b"a shared mapping at an offset writes only its pages (munmap)", false, |f| directed_shared_offset(0, f), fds);

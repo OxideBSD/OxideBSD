@@ -265,6 +265,8 @@ log `unrecognized syscall number N` and return `ENOSYS`.
   against `[VM_MINUSER, VM_MAXUSER)` first (canonical ends are not enough: the hole between them
   panics `VirtAddr`) and visits only what exists (`address_space::next_leaf`, the map, block
   pointers), never every page or block of it: the range may be 100 TiB.
+- **Allocate nothing sized by a file's length or offset** (sparse files make them anything): kernel
+  buffers, frame lists and cache preloads cover only pages used, bounded, failing with `ENOMEM`.
 - **Interrupts are masked for a whole syscall (`SFMASK`).** Inside a syscall: never `hlt()`,
   never gate on `ticks()` (frozen); bound busy-waits with `sys/cpu/tsc.rs` and `spin_loop()`.
   Anything waiting on an interrupt-driven event (tty input, IRQ-woken devices) must block via the

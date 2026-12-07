@@ -361,7 +361,7 @@ pub fn try_fill_file_region(fault_addr: u64, write: bool, exec: bool, from_user:
     // The frame to map, and the flags to map it with.
     let (frame, flags) = if shared {
         // The cache is a spin lock the interrupted code might hold: never waited for here.
-        let frame = MMAP_FILE_CACHE.try_lock()?.get(&content)?.get(file_page as usize).copied()?;
+        let frame = MMAP_FILE_CACHE.try_lock()?.get(&content)?.get(&file_page).copied()?;
         let mut flags = prot_leaf_flags(p) | SHARED_LEAF;
         if max_prot & PROT_WRITE != 0 {
             flags |= MAY_WRITE_LEAF;
@@ -627,8 +627,45 @@ const RLIMIT_MEMLOCK: u64 = 8;
 /// path anywhere) — a later mmap of the same file just allocates a fresh set and re-populates from
 /// the real (correctly `writeback_region`-clamped) file content, exactly as if it were the first
 /// mmap of that file ever.
-static MMAP_FILE_CACHE: Mutex<BTreeMap<u64, Vec<PhysFrame<Size4KiB>>>> =
+/// Per file, only the pages some mapping has shown (page number to frame): nothing here is sized by
+/// the file or by an offset into it, which a sparse file makes as large as its owner likes.
+static MMAP_FILE_CACHE: Mutex<BTreeMap<u64, BTreeMap<u64, PhysFrame<Size4KiB>>>> =
     Mutex::new(BTreeMap::new());
+
+/// A fresh frame holding page `page` of file `content_id` (zeros past `real_size`), read straight
+/// into the frame: never through a buffer as large as the range. `None` out of memory.
+fn file_page_frame(content_id: u64, page: u64, real_size: u64) -> Option<PhysFrame<Size4KiB>> {
+    // The allocator only around the allocation: the read can sleep on the disk (COW.md §4.4).
+    let frame = with_frame_allocator(|fa| fa.allocate_frame())?;
+    let frame_ptr = (memory::phys_mem_offset() + frame.start_address().as_u64()).as_mut_ptr::<u8>();
+    // SAFETY: a frame just allocated, reached through the physical-memory window.
+    unsafe { core::ptr::write_bytes(frame_ptr, 0, 4096) };
+    let len = real_size.saturating_sub(page * 4096).min(4096);
+    if len > 0 {
+        crate::fs::fd::content_read(content_id, page * 4096, frame_ptr as u64, len);
+    }
+    Some(frame)
+}
+
+/// Gives back frames no page table ever showed.
+fn free_unmapped_frames(frames: impl IntoIterator<Item = PhysFrame<Size4KiB>>) {
+    with_frame_allocator(|fa| {
+        for frame in frames {
+            // SAFETY: the caller allocated it and mapped it nowhere.
+            unsafe { fa.deallocate_frame(frame) };
+        }
+    });
+}
+
+/// A list for the frames of a mapping of `pages` pages, or `ENOMEM`: the machine couldn't hold
+/// them, or the kernel heap can't hold the list.
+fn frame_list(pages: u64) -> Result<Vec<PhysFrame<Size4KiB>>, u64> {
+    let mut frames = Vec::new();
+    if pages > memory::frame_counts().0 || frames.try_reserve_exact(pages as usize).is_err() {
+        return Err(ENOMEM);
+    }
+    Ok(frames)
+}
 
 /// How many currently-live `MmapFileRegion`s (across every process) reference each `content_id` —
 /// see `MMAP_FILE_CACHE`'s own doc comment for why this drives real cache eviction rather than
@@ -1301,19 +1338,19 @@ fn do_mmap_file_backed(
     } else if let Some(id) = cache_entry {
         // The frame allocator only around each allocation: the reads can sleep on the disk
         // (COW.md §4.4).
-        let mut frames = Vec::with_capacity(covered_pages as usize);
+        let mut frames = frame_list(covered_pages)?;
         for i in 0..covered_pages {
             let page = file_page + i;
             let (frame, cached) = match memory::pagecache::frame(id, page, memory::pagecache::Fill::Syscall) {
                 Some(frame) => (frame, true),
-                None => {
-                    let frame = with_frame_allocator(|fa| fa.allocate_frame()).ok_or(ENOMEM)?;
-                    let frame_ptr = (phys_offset + frame.start_address().as_u64()).as_mut_ptr::<u8>();
-                    unsafe { core::ptr::write_bytes(frame_ptr, 0, 4096) };
-                    let len = real_size.saturating_sub(page * 4096).min(4096);
-                    crate::fs::fd::content_read(content_id, page * 4096, frame_ptr as u64, len);
-                    (frame, false)
-                }
+                None => match file_page_frame(content_id, page, real_size) {
+                    Some(frame) => (frame, false),
+                    None => {
+                        let own = frames.iter().zip(&cached_pages).filter(|&(_, &c)| !c).map(|(&f, _)| f);
+                        free_unmapped_frames(own);
+                        return Err(ENOMEM);
+                    }
+                },
             };
             frames.push(frame);
             cached_pages.push(cached);
@@ -1327,126 +1364,38 @@ fn do_mmap_file_backed(
         // mmap() time instead of lazily copying-on-write at fault time, the same design choice
         // `fork` already makes elsewhere. Never written back either -- see `writeback_region`'s own
         // `shared` check below.
-        let new_frames = with_frame_allocator(|fa| -> Result<Vec<PhysFrame<Size4KiB>>, u64> {
-            let mut new_frames = Vec::with_capacity(covered_pages as usize);
-            for _ in 0..covered_pages {
-                let frame = fa.allocate_frame().ok_or(ENOMEM)?;
-                let frame_ptr = (phys_offset + frame.start_address().as_u64()).as_mut_ptr::<u8>();
-                unsafe { core::ptr::write_bytes(frame_ptr, 0, 4096) };
-                new_frames.push(frame);
-            }
-            Ok(new_frames)
-        })?;
-        let covered_len = covered_pages * 4096;
-        let read_len = real_size.saturating_sub(off).min(covered_len);
-        if read_len > 0 {
-            let mut staging = alloc::vec![0u8; read_len as usize];
-            let n =
-                crate::fs::fd::content_read(content_id, off, staging.as_mut_ptr() as u64, read_len);
-            if n > 0 {
-                staging.truncate(n as usize);
-                for (i, chunk) in staging.chunks(4096).enumerate() {
-                    let frame_ptr =
-                        (phys_offset + new_frames[i].start_address().as_u64()).as_mut_ptr::<u8>();
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(chunk.as_ptr(), frame_ptr, chunk.len())
-                    };
-                }
-            }
+        let mut new_frames = frame_list(covered_pages)?;
+        for i in 0..covered_pages {
+            let Some(frame) = file_page_frame(content_id, file_page + i, real_size) else {
+                free_unmapped_frames(new_frames);
+                return Err(ENOMEM);
+            };
+            new_frames.push(frame);
         }
         new_frames
     } else {
-        // The cache holds the object's pages from its start, so it has to reach this mapping's end.
-        let cached_pages = file_page + covered_pages;
-        // Grown with the cache unlocked: the read goes into the filesystem, which takes its own
-        // lock and may wait for the disk (`fs::fslock`); a spin lock held across that would stop
-        // every other process that maps a file.
-        let existing_len =
-            MMAP_FILE_CACHE.lock().get(&content_id).map(Vec::len).unwrap_or(0) as u64;
-        let grown = if existing_len < cached_pages {
-            // First mmap of this file, or a later mmap asking for more real-content pages than any
-            // earlier one did -- allocate+zero exactly the *new* frames needed and append them,
-            // never discarding whatever's already cached (those frames may already be live in
-            // another process's, or this same process's, own page table -- see MMAP_FILE_CACHE's
-            // own doc comment for why replacing them outright would be a real correctness bug, not
-            // just a missed optimization).
-            let new_frames: Vec<PhysFrame<Size4KiB>> = with_frame_allocator(|fa| {
-                let mut new_frames = Vec::with_capacity((cached_pages - existing_len) as usize);
-                for _ in existing_len..cached_pages {
-                    let frame = fa.allocate_frame().ok_or(ENOMEM)?;
-                    let frame_ptr =
-                        (phys_offset + frame.start_address().as_u64()).as_mut_ptr::<u8>();
-                    unsafe { core::ptr::write_bytes(frame_ptr, 0, 4096) };
-                    new_frames.push(frame);
-                }
-                Ok::<_, u64>(new_frames)
-            })?;
-            // Populate only the genuinely new region from real file content, via one staging
-            // buffer read (read_inode_at already walks the real block chain internally, so this
-            // doesn't need its own frame-by-frame loop the way population once did) then copied
-            // out page by page (frames from a bump allocator aren't guaranteed physically
-            // contiguous, so a single multi-page write through the phys-mem-offset window isn't
-            // safe). Clamped to the real object's own current length -- a file shorter than the
-            // requested mapping leaves the remainder zero (already true: `new_frames` start
-            // zeroed), matching POSIX's own "bytes past EOF within the mapped region read as
-            // zero".
-            let new_region_start = existing_len * 4096;
-            let covered_len = cached_pages * 4096;
-            let read_len = real_size
-                .saturating_sub(new_region_start)
-                .min(covered_len - new_region_start);
-            if read_len > 0 {
-                let mut staging = alloc::vec![0u8; read_len as usize];
-                let n = crate::fs::fd::content_read(
-                    content_id,
-                    new_region_start,
-                    staging.as_mut_ptr() as u64,
-                    read_len,
-                );
-                if n > 0 {
-                    staging.truncate(n as usize);
-                    for (i, chunk) in staging.chunks(4096).enumerate() {
-                        let frame_ptr = (phys_offset + new_frames[i].start_address().as_u64())
-                            .as_mut_ptr::<u8>();
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(chunk.as_ptr(), frame_ptr, chunk.len())
-                        };
+        // The cache gets the pages this mapping shows that it hasn't already; those it has stay,
+        // being possibly mapped elsewhere. It is not locked across a read: that goes into the
+        // filesystem, which takes its own lock and may wait for the disk (`fs::fslock`).
+        let mut frames = frame_list(covered_pages)?;
+        for page in file_page..file_page + covered_pages {
+            let cached = MMAP_FILE_CACHE.lock().get(&content_id).and_then(|f| f.get(&page).copied());
+            let frame = match cached {
+                Some(frame) => frame,
+                None => {
+                    // Pages already added stay for the next mapping if this one fails.
+                    let new = file_page_frame(content_id, page, real_size).ok_or(ENOMEM)?;
+                    let kept = *MMAP_FILE_CACHE.lock().entry(content_id).or_default().entry(page).or_insert(new);
+                    if kept != new {
+                        // Another mapping added the page during the read: its frame stands.
+                        free_unmapped_frames([new]);
                     }
+                    kept
                 }
-            }
-            Some(new_frames)
-        } else {
-            None
-        };
-        let mut cache = MMAP_FILE_CACHE.lock();
-        if let Some(new_frames) = grown {
-            if cache.get(&content_id).map(Vec::len).unwrap_or(0) as u64 == existing_len {
-                cache.entry(content_id).or_default().extend(new_frames);
-            } else {
-                // Another mapping grew the entry meanwhile: its frames stand, these go back.
-                with_frame_allocator(|fa| {
-                    for frame in new_frames {
-                        // SAFETY: allocated above, never mapped anywhere.
-                        unsafe { fa.deallocate_frame(frame) };
-                    }
-                });
-            }
+            };
+            frames.push(frame);
         }
-        // `.entry(...).or_default()`, not `.get(...).expect(...)`: the growth block above is
-        // skipped entirely when `covered_pages == 0` (an object with no real content yet, e.g. a
-        // freshly `open(O_CREAT)`'d file `mmap()`'d before any `write()`/`ftruncate()`) *and*
-        // nothing was cached for this content_id before (`existing_len == 0`, so `0 < 0` is
-        // false) -- the very first such mmap of a file had no entry to `.get()`, and the `.expect`
-        // here panicked instead of just producing the correct empty `frames` list. Found live, not
-        // caught by this session's own smoke test (every scenario there `ftruncate`s first).
-        cache
-            .entry(content_id)
-            .or_default()
-            .iter()
-            .skip(file_page as usize)
-            .take(covered_pages as usize)
-            .copied()
-            .collect()
+        frames
     };
 
     let base = {
@@ -1454,7 +1403,17 @@ fn do_mmap_file_backed(
         // A shared mapping of a file opened read-only can never be made writable (`mprotect`).
         let max_prot = if !private && !fd_writable { R | PROT_EXEC } else { PROT_ALL };
         let kind = VmKind::File { content: content_id, page: file_page, eof_page: file_page + covered_pages, cache: cache_entry };
-        reserve(caller_pid, fixed_base, hint, region_len, |end| VmEntry::new(end, map_prot(prot), max_prot, !private, kind))?
+        reserve(caller_pid, fixed_base, hint, region_len, |end| VmEntry::new(end, map_prot(prot), max_prot, !private, kind))
+    };
+    let base = match base {
+        Ok(base) => base,
+        Err(e) => {
+            if private {
+                let own = frames.iter().enumerate().filter(|&(i, _)| cached_pages.get(i) != Some(&true)).map(|(_, &f)| f);
+                free_unmapped_frames(own);
+            }
+            return Err(e);
+        }
     };
 
     let writable = prot & PROT_WRITE != 0;
@@ -1593,25 +1552,31 @@ fn writeback_region(region: &MmapFileRegion, phys_offset: VirtAddr) {
     if end <= start {
         return;
     }
-    let write_len = end - start;
-    // Stages a contiguous buffer from MMAP_FILE_CACHE's own frame list (indexed by absolute file
-    // page, not re-derived from `va_start`): this runs from `do_munmap`/exit cleanup, potentially
-    // after the page is already unmapped from the caller's own table, so the content has to come
-    // from the frame itself, not a fresh page-table walk; frames aren't guaranteed physically
-    // contiguous, so `content_write` needs one assembled buffer, not a per-frame call.
-    let mut staging = alloc::vec![0u8; write_len as usize];
-    {
-        let cache = MMAP_FILE_CACHE.lock();
-        let Some(frames) = cache.get(&region.content_id) else {
-            return;
-        };
-        for (i, chunk) in staging.chunks_mut(4096).enumerate() {
-            let Some(frame) = frames.get(region.file_page as usize + i) else { break };
-            let frame_ptr = (phys_offset + frame.start_address().as_u64()).as_ptr::<u8>();
-            unsafe { core::ptr::copy_nonoverlapping(frame_ptr, chunk.as_mut_ptr(), chunk.len()) };
+    // The content comes from the cache's frames, not a page-table walk: this runs from `munmap` and
+    // exit, perhaps after the pages are unmapped. Only pages the cache holds are written (indexed by
+    // absolute file page); consecutive ones go together through a small buffer.
+    let pages: Vec<(u64, PhysFrame<Size4KiB>)> = MMAP_FILE_CACHE
+        .lock()
+        .get(&region.content_id)
+        .map(|f| f.range(region.file_page..end.div_ceil(4096)).map(|(&page, &frame)| (page, frame)).collect())
+        .unwrap_or_default();
+    const RUN: usize = 16;
+    let mut staging = alloc::vec![0u8; RUN * 4096];
+    let mut i = 0;
+    while i < pages.len() {
+        let first = pages[i].0;
+        let mut n = 0;
+        while n < RUN && pages.get(i + n).is_some_and(|&(page, _)| page == first + n as u64) {
+            let frame_ptr = (phys_offset + pages[i + n].1.start_address().as_u64()).as_ptr::<u8>();
+            // SAFETY: a cache frame, read through the physical-memory window into its own page of
+            // `staging`.
+            unsafe { core::ptr::copy_nonoverlapping(frame_ptr, staging[n * 4096..].as_mut_ptr(), 4096) };
+            n += 1;
         }
+        let at = first * 4096;
+        crate::fs::fd::content_write(region.content_id, at, staging.as_ptr() as u64, (n as u64 * 4096).min(end - at));
+        i += n;
     }
-    crate::fs::fd::content_write(region.content_id, start, staging.as_ptr() as u64, write_len);
 }
 
 /// `SYS_MUNMAP`'s real logic. Unmaps every page actually present in `[addr, addr + len)` from the

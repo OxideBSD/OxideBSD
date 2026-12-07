@@ -182,6 +182,13 @@ pub fn entry_for(content_id: u64) -> Option<EntryId> {
         None => return None,
     };
     let pages = size.div_ceil(PAGE) as usize;
+    // Sized by the file, which may be sparse and huge: a file the heap can't describe isn't cached.
+    let mut unfilled = Vec::new();
+    if unfilled.try_reserve_exact(pages).is_err() {
+        c.free_ids.push(id);
+        return None;
+    }
+    unfilled.resize(pages, None);
     let clock = c.clock;
     crate::kern::vfs_subr::vhold(content_id as *mut vfs_if::Vnode);
     c.entries.insert(
@@ -189,7 +196,7 @@ pub fn entry_for(content_id: u64) -> Option<EntryId> {
         Entry {
             content_id,
             size,
-            frames: alloc::vec![None; pages],
+            frames: unfilled,
             blocks,
             stale: false,
             uses: 0,
@@ -420,17 +427,21 @@ pub fn reclaim(free: &mut dyn FnMut(PhysFrame<Size4KiB>)) -> bool {
 
 /// The VFS's, before file `content_id`'s blocks change (`kern::vnode_if`: a write, a truncate, an
 /// allocation): later users read it afresh; processes already mapping the old pages keep them
-/// until they exit. An entry still in use, with pages never filled, fills them now from
+/// until they exit. An entry still in use, with pages never filled, fills those on disk now from
 /// its blocks, while they still hold the old contents (`DEMANDPAGE.md` §5.3); a page it can't fill
 /// is never filled later (`stale`), so nothing reads a block oxfs may give to another file.
 pub fn changed(content_id: u64) {
     let unfilled: Vec<u64> = {
         let c = CACHE.lock();
         let Some(e) = c.by_content.get(&content_id).and_then(|id| c.entries.get(id)) else { return };
-        if e.uses == 0 || e.blocks.is_none() {
-            Vec::new()
-        } else {
-            (0..e.frames.len() as u64).filter(|&p| e.frames[p as usize].is_none()).collect()
+        match &e.blocks {
+            // Only pages with a block: a hole in this entry's map stays one for it, filled with
+            // zeros whenever first touched. Reading holes in now would make a sparse file as large
+            // in memory as its length.
+            Some((_, runs)) if e.uses > 0 => (0..e.frames.len() as u64)
+                .filter(|&p| e.frames[p as usize].is_none() && block_of(runs, p).is_some())
+                .collect(),
+            _ => Vec::new(),
         }
     };
     let id = CACHE.lock().by_content.get(&content_id).copied();
