@@ -11,6 +11,8 @@
 //! `ucontext_t` all arrived correctly shaped and populated, then checks (after the `tkill` syscall
 //! itself returns, i.e. after a real `sigreturn` round trip actually resumed the interrupted
 //! instruction stream correctly) that `sigpending()` reports the signal as no longer pending.
+//! Then that a handler can't change the interrupted code's FPU state, and that a forged
+//! ucontext gets ring 3 nothing (`forged_sigreturn`).
 //!
 //! Deliberately a real spawned ELF driven through genuine `SYSCALL`/`SYSRETQ`, not a plain Rust
 //! function call from a test's own `main()` -- see `regress/itimer-syscall-smoke/src/main.rs`'s
@@ -33,6 +35,8 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 
 const SYS_EXIT: u64 = 1;
+const SYS_FORK: u64 = 2;
+const SYS_WAIT4: u64 = 7;
 const SYS_WRITE: u64 = 4;
 const SYS_GETPID: u64 = 20;
 const SYS_SIGACTION: u64 = 117;
@@ -52,6 +56,12 @@ const SYS_TEST_EXIT: u64 = 9999;
 
 const STDOUT: u64 = 1;
 const SIGUSR1: u64 = 10;
+const SIGSEGV: i32 = 11;
+const EINVAL: u64 = 22;
+/// `gregs` indices (musl's `REG_*`).
+const REG_RSP: usize = 15;
+const REG_RIP: usize = 16;
+const REG_EFL: usize = 17;
 /// Real Linux/x86_64 value -- matches `sys/process/mod.rs`'s own `SA_SIGINFO`.
 const SA_SIGINFO: u64 = 0x00000004;
 /// Real Linux `SI_USER` -- matches `sys/syscall/mod.rs`'s own `SI_USER`.
@@ -199,7 +209,99 @@ extern "C" fn signal_handler(signum: i64, siginfo: *const RawSiginfo, ucontext: 
         let uc = unsafe { &*ucontext };
         HANDLER_UC_SIGMASK0.store(uc.uc_sigmask[0], Ordering::SeqCst);
     }
+    // A hostile handler: rewrites what `sigreturn` will restore (`forged_sigreturn`).
+    let reg = FORGE_REG.load(Ordering::SeqCst);
+    if reg != u64::MAX && !ucontext.is_null() {
+        // SAFETY: the handler owns its ucontext until it returns, and `reg` is a `gregs` index.
+        unsafe {
+            let slot = (&raw const (*ucontext).uc_mcontext.gregs).cast::<u64>().cast_mut().add(reg as usize);
+            let old = slot.read_volatile();
+            slot.write_volatile((old | FORGE_SET.load(Ordering::SeqCst)) & !FORGE_CLEAR.load(Ordering::SeqCst));
+        }
+    }
     HANDLER_RAN.store(true, Ordering::SeqCst);
+}
+
+static FORGE_REG: AtomicU64 = AtomicU64::new(u64::MAX);
+static FORGE_SET: AtomicU64 = AtomicU64::new(0);
+static FORGE_CLEAR: AtomicU64 = AtomicU64::new(0);
+
+/// Has the next handler run change `gregs[reg]`, then takes a `SIGUSR1`.
+fn signal_with_forged(reg: usize, set: u64, clear: u64, pid: u64) {
+    FORGE_REG.store(reg as u64, Ordering::SeqCst);
+    FORGE_SET.store(set, Ordering::SeqCst);
+    FORGE_CLEAR.store(clear, Ordering::SeqCst);
+    // SAFETY: a plain system call.
+    let _ = unsafe { syscall(SYS_TKILL, pid, SIGUSR1, 0) };
+    FORGE_REG.store(u64::MAX, Ordering::SeqCst);
+}
+
+/// What `sigreturn` takes from a ucontext is the program's to choose, so none of it may give ring
+/// 3 anything it couldn't do itself, or reach the kernel: privileged RFLAGS bits are dropped, and a
+/// hostile RIP or RSP kills only the process that set it.
+fn forged_sigreturn(pid: u64) -> bool {
+    let mut ok = true;
+    let mut fail = |what: &[u8]| {
+        write_bytes(b"sa-siginfo-syscall-smoke: forged sigreturn: ");
+        write_bytes(what);
+        write_bytes(b"\n");
+        ok = false;
+    };
+
+    // SAFETY: a plain system call; with no handler running there is nothing to return from.
+    if unsafe { syscall(SYS_SIGRETURN, 0, 0, 0) } != Err(EINVAL) {
+        fail(b"sigreturn outside a handler wasn't EINVAL");
+    }
+
+    // IOPL 3, NT, VM, VIF, VIP set and IF clear.
+    const IF: u64 = 0x200;
+    const PRIVILEGED: u64 = 0x3000 | 0x4000 | 0x2_0000 | 0x8_0000 | 0x10_0000;
+    signal_with_forged(REG_EFL, PRIVILEGED, IF, pid);
+    let rflags: u64;
+    // SAFETY: reads RFLAGS through the stack.
+    unsafe { asm!("pushfq", "pop {}", out(reg) rflags) };
+    if rflags & PRIVILEGED != 0 || rflags & IF == 0 {
+        fail(b"a privileged RFLAGS bit reached ring 3");
+    }
+
+    // (register, value): the child must die of SIGSEGV, and the parent go on.
+    let hostile: [(usize, u64); 8] = [
+        (REG_RIP, 0x0000_8000_0000_0000), // the first non-canonical address
+        (REG_RIP, 0x0000_7fff_ffff_ffff), // the last user one
+        (REG_RIP, 0xffff_8000_0000_0000),
+        (REG_RIP, 0xffff_ffff_8000_0000), // the kernel's own text
+        (REG_RIP, 0xdead_beef_dead_beef),
+        (REG_RIP, 0),
+        (REG_RSP, 0x0000_8000_0000_0000),
+        (REG_RSP, 0xffff_ffff_8000_0000),
+    ];
+    for (reg, value) in hostile {
+        // SAFETY: fork and wait4 with a valid status pointer.
+        match unsafe { syscall(SYS_FORK, 0, 0, 0) } {
+            Ok(0) => {
+                signal_with_forged(reg, value, !value, pid_of_child());
+                // Using the stack must fault for a hostile RSP; a hostile RIP never gets here.
+                // SAFETY: meant to fault; if it doesn't, the exit below reports it.
+                unsafe { asm!("push rax", "pop rax") };
+                let _ = unsafe { syscall(SYS_EXIT, 0, 0, 0) };
+            }
+            Ok(child) => {
+                let mut status: i32 = -1;
+                // SAFETY: as above.
+                let waited = unsafe { syscall4(SYS_WAIT4, child, &mut status as *mut i32 as u64, 0, 0) };
+                if waited != Ok(child) || status & 0x7f != SIGSEGV {
+                    fail(if reg == REG_RIP { b"a hostile RIP didn't kill the child with SIGSEGV" } else { b"a hostile RSP didn't kill the child with SIGSEGV" });
+                }
+            }
+            Err(_) => fail(b"fork failed"),
+        }
+    }
+    ok
+}
+
+fn pid_of_child() -> u64 {
+    // SAFETY: a plain system call.
+    unsafe { syscall(SYS_GETPID, 0, 0, 0) }.unwrap_or(0)
 }
 
 /// Overwrites the SSE and x87 state `fpu_survives_a_handler` set, as any handler that formats a
@@ -368,6 +470,10 @@ pub extern "C" fn _start() -> ! {
     }
 
     if !fpu_survives_a_handler(pid) {
+        test_exit(false);
+    }
+
+    if !forged_sigreturn(pid) {
         test_exit(false);
     }
 
