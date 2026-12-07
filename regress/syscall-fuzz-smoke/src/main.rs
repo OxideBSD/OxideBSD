@@ -113,9 +113,14 @@ unsafe fn syscall4(number: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> Result<u6
     if failed != 0 { Err(ret) } else { Ok(ret) }
 }
 
+/// Where this program's own output goes: descriptor 1, until the sweep's child moves it (it gives
+/// descriptors 1 and 2 to a pseudo-terminal, so that what it does to "the terminal" is not done to
+/// the console its parent prints on).
+static OUT_FD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(STDOUT);
+
 fn write_bytes(s: &[u8]) {
     unsafe {
-        let _ = syscall(SYS_WRITE, STDOUT, s.as_ptr() as u64, s.len() as u64);
+        let _ = syscall(SYS_WRITE, OUT_FD.load(core::sync::atomic::Ordering::Relaxed), s.as_ptr() as u64, s.len() as u64);
     }
 }
 
@@ -1276,6 +1281,46 @@ fn directed_fallocate(_fds: (u64, u64, u64)) -> Option<&'static [u8]> {
     None
 }
 
+/// A process blocked in a read of the console can be killed: SIGKILL ends it, whatever the buffer
+/// it passed (a valid one, or a kernel address, which must fail with `EFAULT` once input arrives and
+/// not stop the kill). The sweep found a child it could not kill. `kernel_buf`: the buffer is a
+/// kernel address.
+fn directed_kill_console_read(kernel_buf: bool, _fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    const SYS_KILL: u64 = 116;
+    let buf = [0u8; 16];
+    let target = if kernel_buf { 0xffff_c080_000f_cfff } else { buf.as_ptr() as u64 };
+    let pid = match unsafe { syscall(SYS_FORK, 0, 0, 0) } {
+        Ok(0) => {
+            // Reads the console (descriptor 2), as the sweep's child did; if it comes back at once,
+            // that is a result too (exit 7).
+            let _ = unsafe { syscall(SYS_READ, 2, target, 16) };
+            exit(7)
+        }
+        Ok(pid) => pid,
+        Err(_) => return Some(b"fork failed"),
+    };
+    let mut status: i32 = 0;
+    let wait = |status: &mut i32, ms: u64| -> bool {
+        let start = sweep::now_ms();
+        while sweep::now_ms().saturating_sub(start) < ms {
+            if matches!(unsafe { syscall(SYS_WAIT4, pid, status as *mut i32 as u64, 1) }, Ok(p) if p == pid) {
+                return true;
+            }
+            let _ = unsafe { syscall(24, 0, 0, 0) };
+        }
+        false
+    };
+    if wait(&mut status, 1500) {
+        write_bytes(if (status as u64 >> 8) & 0xff == 7 { b"the read returned at once; " } else { b"the child ended on its own; " });
+        return None;
+    }
+    let _ = unsafe { syscall(SYS_KILL, pid, 9, 0) };
+    if !wait(&mut status, 4000) {
+        return Some(b"SIGKILL did not end a process blocked in a console read");
+    }
+    None
+}
+
 /// Runs a directed test in a child (a fault in it is a result, not the end of the run) and reports it.
 fn directed(name: &[u8], known_bug: bool, test: fn((u64, u64, u64)) -> Option<&'static [u8]>, fds: (u64, u64, u64)) -> bool {
     write_bytes(b"syscall-fuzz-smoke: ");
@@ -1410,6 +1455,8 @@ pub extern "C" fn _start() -> ! {
     ok &= directed(b"a MAP_SHARED|MAP_ANON page is shared across fork", false, directed_shared_anon_fork, fds);
     ok &= directed(b"shared anonymous memory is freed with its last user", false, directed_shared_anon_leak, fds);
     ok &= directed(b"a PROT_NONE shared anonymous page made writable is shared across fork", false, directed_shared_anon_none, fds);
+    ok &= directed(b"SIGKILL ends a process blocked in a console read (valid buffer)", false, |f| directed_kill_console_read(false, f), fds);
+    ok &= directed(b"SIGKILL ends a process blocked in a console read (kernel-address buffer)", false, |f| directed_kill_console_read(true, f), fds);
     ok &= directed(b"ranges that run past the user range fail cleanly in every memory call", false, directed_straddling_ranges, fds);
     ok &= directed(b"files are sparse: growing is instant, holes read as zeros, cuts stay cut", false, directed_sparse_file, fds);
     ok &= directed(b"fallocate allocates, extends, keeps data, and refuses other modes", false, directed_fallocate, fds);
@@ -1423,8 +1470,6 @@ pub extern "C" fn _start() -> ! {
     if !ok {
         fail(b"a directed memory test failed (above)");
     }
-
-    sweep::run(fds);
 
     // One round first, so the page cache and whatever else warms up has before the baseline.
     let mut free_before = 0;
@@ -1464,6 +1509,8 @@ pub extern "C" fn _start() -> ! {
     if free_after + LEAK_SLACK_KIB < free_before {
         fail(b"memory was lost across the rounds");
     }
+    // The sweep last: what it leaves behind must not matter to the rounds above, and is probed after.
+    sweep::run(fds);
     write_bytes(b"syscall-fuzz-smoke: survived\n");
     test_exit(true)
 }

@@ -63,6 +63,7 @@ fn skipped(nr: u64) -> bool {
         | 227 | 576 // clock_settime, sethostname
         | 486 // reboot
         | 495 | 529 | 530 // sigtimedwait, pause, sigsuspend: block
+        | 538 | 539 | 547 | 549 | 551 | 552 // mq_timedsend/receive, semop, semtimedop, msgsnd, msgrcv: block
         | 558 // get_keyevent: blocks
     )
 }
@@ -80,6 +81,8 @@ const LENS: [u64; 22] = [
 ];
 
 struct Pool {
+    /// The slave end of a pseudo-terminal the child uses as its descriptors 1 and 2.
+    slave: u64,
     kern: [u64; KERNEL_TARGETS],
     ptrs: [u64; 24],
     n_ptrs: usize,
@@ -184,11 +187,35 @@ fn build_pool(fds: (u64, u64, u64)) -> Pool {
     let dir = open(b"/tmp", 0, 0).unwrap_or(0xffff);
     let null = open(b"/dev/null", O_RDWR, 0).unwrap_or(0xffff);
     let _ = unsafe { syscall(SYS_DUP2, null, 0, 0) };
-    let fds = [fds.0, fds.1, fds.2, dir, pipefd[0] as u64, pipefd[1] as u64, sock, null, 1, 2, 0xffff_ffff, 1000];
-    for fd in [pipefd[0] as u64, pipefd[1] as u64, sock] {
+    // A pseudo-terminal of the child's own: /dev/ptmx, its number (TIOCGPTN), unlocked
+    // (TIOCSPTLCK), and its slave /dev/pts/N.
+    let master = open(b"/dev/ptmx", O_RDWR, 0).unwrap_or(0xffff);
+    let (mut n, zero) = (0u32, 0u32);
+    let _ = unsafe { syscall(124, master, 0x8004_5430, (&raw mut n) as u64) };
+    let _ = unsafe { syscall(124, master, 0x4004_5431, (&raw const zero) as u64) };
+    let mut path = *b"/dev/pts/\0\0\0\0\0\0\0\0";
+    let mut len = 9;
+    let mut digits = [0u8; 8];
+    let (mut m, mut d) = (n, 0);
+    loop {
+        digits[d] = b'0' + (m % 10) as u8;
+        m /= 10;
+        d += 1;
+        if m == 0 {
+            break;
+        }
+    }
+    while d > 0 {
+        d -= 1;
+        path[len] = digits[d];
+        len += 1;
+    }
+    let slave = open(&path[..len], O_RDWR, 0).unwrap_or_else(|_| fail(b"sweep: could not open a pseudo-terminal slave"));
+    let fds = [fds.0, fds.1, fds.2, dir, pipefd[0] as u64, pipefd[1] as u64, sock, null, slave, master, 0xffff_ffff, 1000];
+    for fd in [pipefd[0] as u64, pipefd[1] as u64, sock, slave, master] {
         nonblocking(fd);
     }
-    Pool { kern, ptrs, n_ptrs, fds, n_fds: fds.len(), ro_anon: anon, ro_file: file }
+    Pool { slave, kern, ptrs, n_ptrs, fds, n_fds: fds.len(), ro_anon: anon, ro_file: file }
 }
 
 impl Sweep {
@@ -296,16 +323,71 @@ impl Sweep {
     }
 }
 
+/// Memory this program lives on: its image, the sweep's pool and progress page, its stack. A call
+/// that maps, unmaps or protects a range overlapping them would be doing what it was asked (a valid
+/// `munmap` of the program's own pages), and end the program, which is no finding. Such a call gets a
+/// harmless page instead; ranges that start anywhere else, kernel addresses included, are left alone.
+fn tame(nr: u64, a: &mut [u64; 4]) {
+    const PROTECTED: [(u64, u64); 3] = [
+        (0x1340_0000, 0x1350_0000),
+        (SCRATCH_BASE + 0x70_0000, SCRATCH_BASE + 0x80_0000),
+        (0x7fff_f000_0000, 0x8000_0000_0000),
+    ];
+    // prlimit64's first argument is a process: given 1 it set the limits of this program's parent
+    // (it is root, so that is allowed), which every later child inherited (no address space at all).
+    // The caller only: pid 0.
+    if nr == 478 {
+        a[0] = 0;
+    }
+    if matches!(nr, 100 | 101 | 492) {
+        let end = a[0].saturating_add(a[1]);
+        if PROTECTED.iter().any(|&(lo, hi)| a[0] < hi && end > lo) {
+            a[0] = 0x1000;
+            a[1] = PAGE;
+        }
+    }
+}
+
 /// The child: every call number, `CALLS_PER_NR` times.
 fn child(round: u64, pool: Pool, hb: u64, fd_file: u64) -> ! {
+    // Output moves to descriptor 50 (the console); descriptors 1 and 2 become the pseudo-terminal's
+    // slave, so a small integer a call gets for a descriptor lands there, not on the console.
+    const OUT: u64 = 50;
+    let _ = unsafe { syscall(SYS_DUP2, STDOUT, OUT, 0) };
+    OUT_FD.store(OUT, core::sync::atomic::Ordering::Relaxed);
+    let _ = unsafe { syscall(SYS_DUP2, pool.slave, 1, 0) };
+    let _ = unsafe { syscall(SYS_DUP2, pool.slave, 2, 0) };
     let mut sw = Sweep { rng: Rng((SWEEP_SEED_BASE + round) | 1), pool, round, hb };
     let mut calls: u64 = 0;
+    let mut free_before = mem_free_kib();
     for nr in 1..=MAX_NR {
         if skipped(nr) {
             continue;
         }
+        // Can memory still be had? Fresh pages mapped and touched: a call that leaves the system
+        // unable to give a process a frame (with memory free) kills this child here, and the call
+        // above is the last of the group that did it.
+        let probe = SCRATCH_BASE + 0x7c_0000;
+        if mmap(probe, 16 * PAGE, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, 0xffff_ffff, 0) {
+            for i in 0..16 {
+                unsafe { write_volatile((probe + i * PAGE) as *mut u8, 1) };
+            }
+            let _ = unsafe { syscall(SYS_MUNMAP, probe, 16 * PAGE, 0) };
+        }
+        // Memory a call group took (the child's own mappings come back when it exits; what a
+        // persistent kernel object takes does not): reported when large, to find what takes it.
+        let free = mem_free_kib();
+        if free_before > free + 16 * 1024 {
+            write_bytes(b"  (sweep: free memory fell by ");
+            write_num(free_before - free);
+            write_bytes(b" KiB during the calls before call ");
+            write_num(nr);
+            write_bytes(b")\n");
+        }
+        free_before = free;
         for _ in 0..CALLS_PER_NR {
-            let a = [sw.arg(0), sw.arg(1), sw.arg(2), sw.arg(3)];
+            let mut a = [sw.arg(0), sw.arg(1), sw.arg(2), sw.arg(3)];
+            tame(nr, &mut a);
             calls += 1;
             // Progress for the parent's watchdog: the call number and how many calls so far.
             unsafe {
@@ -351,6 +433,7 @@ pub fn run(fds: (u64, u64, u64)) {
             Err(_) => fail(b"sweep: fork"),
         };
         let (mut last, mut since) = (0u64, now_ms());
+        let mut beat = now_ms();
         let mut status: i32 = 0;
         loop {
             match unsafe { syscall(SYS_WAIT4, pid, &mut status as *mut i32 as u64, WNOHANG) } {
@@ -361,7 +444,17 @@ pub fn run(fds: (u64, u64, u64)) {
             let progress = unsafe { read_volatile(hb as *const u64) };
             if progress != last {
                 (last, since) = (progress, now_ms());
-            } else if now_ms().saturating_sub(since) > STUCK_MS {
+                beat = now_ms();
+            } else if now_ms().saturating_sub(beat) > 2000 {
+                // The child is quiet: say the parent is still running, and where the child is.
+                beat = now_ms();
+                write_bytes(b"  (sweep watchdog: child still in call ");
+                write_num(unsafe { read_volatile((hb + 8) as *const u64) });
+                write_bytes(b", ");
+                write_num(now_ms().saturating_sub(since));
+                write_bytes(b" ms without progress)\n");
+            }
+            if progress == last && now_ms().saturating_sub(since) > STUCK_MS {
                 let nr = unsafe { read_volatile((hb + 8) as *const u64) };
                 let _ = unsafe { syscall(SYS_KILL, pid, SIGKILL, 0) };
                 let _ = unsafe { syscall(SYS_WAIT4, pid, &mut status as *mut i32 as u64, 0) };
@@ -374,6 +467,9 @@ pub fn run(fds: (u64, u64, u64)) {
             }
             let _ = unsafe { syscall(SYS_SCHED_YIELD, 0, 0, 0) };
         }
+        write_bytes(b"syscall-fuzz-smoke: free memory after the round ");
+        write_num(mem_free_kib());
+        write_bytes(b" KiB\n");
         let status = status as u64;
         if status & 0x7f != 0 && status & 0x7f != SIGPIPE {
             write_bytes(b"syscall-fuzz-smoke: the sweep's child was killed by signal ");
@@ -391,9 +487,42 @@ pub fn run(fds: (u64, u64, u64)) {
         }
     }
     write_bytes(b"syscall-fuzz-smoke: the hostile-pointer sweep found nothing\n");
+    post_probe(fds);
+}
+
+/// After the sweep: can a fresh process still be given an anonymous page, and a private page of a
+/// file from the page cache? (The memory rounds that ran after the sweep once died of a false "out
+/// of memory" with gigabytes free; each is tried alone, in a child, and what ended it is said.)
+fn post_probe(fds: (u64, u64, u64)) {
+    for (what, file) in [(&b"an anonymous page"[..], false), (b"a private file page", true)] {
+        let base = SCRATCH_BASE + 0x7d_0000;
+        let pid = match unsafe { syscall(SYS_FORK, 0, 0, 0) } {
+            Ok(0) => {
+                if file {
+                    if !mmap(base, PAGE, PROT_READ, MAP_FIXED | MAP_PRIVATE, fds.0, 3 * PAGE) {
+                        exit(3);
+                    }
+                    let _ = unsafe { read_volatile(base as *const u8) };
+                } else {
+                    if !mmap(base, PAGE, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, 0xffff_ffff, 0) {
+                        exit(3);
+                    }
+                    unsafe { write_volatile(base as *mut u8, 1) };
+                }
+                exit(0)
+            }
+            Ok(pid) => pid,
+            Err(_) => fail(b"post-sweep probe: fork"),
+        };
+        let mut status: i32 = 0;
+        let _ = unsafe { syscall(SYS_WAIT4, pid, &mut status as *mut i32 as u64, 0) };
+        write_bytes(b"syscall-fuzz-smoke: after the sweep, ");
+        write_bytes(what);
+        write_bytes(if status == 0 { b": ok\n" } else { b": FAILED (the child was killed or failed)\n" });
+    }
 }
 
 /// The pool is plain data, copied for the child (it is built once, before the fork).
 fn build_copy(p: &Pool) -> Pool {
-    Pool { kern: p.kern, ptrs: p.ptrs, n_ptrs: p.n_ptrs, fds: p.fds, n_fds: p.n_fds, ro_anon: p.ro_anon, ro_file: p.ro_file }
+    Pool { slave: p.slave, kern: p.kern, ptrs: p.ptrs, n_ptrs: p.n_ptrs, fds: p.fds, n_fds: p.n_fds, ro_anon: p.ro_anon, ro_file: p.ro_file }
 }
