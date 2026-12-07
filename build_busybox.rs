@@ -9,7 +9,6 @@
 /// name, and BusyBox picks the applet from `argv[0]`. Editing this file rebuilds BusyBox
 /// (several minutes): batch roster changes.
 const BUSYBOX_APPLETS: &[(&str, &str)] = &[
-    ("AR", "ar"),
     ("BB_ARCH", "arch"),
     ("AWK", "awk"),
     ("BASE64", "base64"),
@@ -72,7 +71,6 @@ const BUSYBOX_APPLETS: &[(&str, &str)] = &[
     ("SPLIT", "split"),
     ("SSL_CLIENT", "ssl_client"),
     ("STAT", "stat"),
-    ("STRINGS", "strings"),
     ("SUM", "sum"),
     ("TAIL", "tail"),
     ("TEE", "tee"),

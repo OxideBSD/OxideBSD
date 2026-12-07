@@ -1,0 +1,19 @@
+# Which dist set each installed path belongs to (OxideBSD-doc RAM_FLOOR.md §4.3.2), as NetBSD's
+# distrib/sets/lists do. One pattern per line: `*` matches within a path component, `**` any
+# number of components. A path belongs to the set whose matching pattern is the most specific:
+# an exact path over any pattern, then the longer pattern. A path no list claims, or two claim
+# equally, fails the build.
+#
+# comp: what a compiler needs besides itself (headers, C start files and libraries), as NetBSD's
+# and OpenBSD's comp sets hold; the installer adds it with clang or gcc.
+./usr/include
+./usr/include/**
+./usr/lib/*.a
+./usr/lib/*.o
+./usr/lib/libc.so
+./usr/lib/libgcc_s.so
+./usr/lib/cmake
+./usr/lib/cmake/**
+./usr/lib/pkgconfig
+./usr/lib/pkgconfig/**
+./etc/mtree/comp.mtree

@@ -189,6 +189,10 @@ name = "fork-exec-smoke"
 version = "0.1.0"
 
 [[package]]
+name = "gcc-syscall-smoke"
+version = "0.1.0"
+
+[[package]]
 name = "getrandom-syscall-smoke"
 version = "0.1.0"
 

@@ -1,0 +1,46 @@
+# Which dist set each installed path belongs to (OxideBSD-doc RAM_FLOOR.md §4.3.2), as NetBSD's
+# distrib/sets/lists do. One pattern per line: `*` matches within a path component, `**` any
+# number of components. A path belongs to the set whose matching pattern is the most specific:
+# an exact path over any pattern, then the longer pattern. A path no list claims, or two claim
+# equally, fails the build.
+#
+# gcc: GCC (C and C++), GNU binutils and libstdc++; optional, with comp.
+./usr/bin/addr2line
+./usr/bin/ar
+./usr/bin/as
+./usr/bin/c++
+./usr/bin/c++filt
+./usr/bin/cpp
+./usr/bin/elfedit
+./usr/bin/g++
+./usr/bin/gcc
+./usr/bin/gcc-ar
+./usr/bin/gcc-nm
+./usr/bin/gcc-ranlib
+./usr/bin/gcov
+./usr/bin/gcov-dump
+./usr/bin/gcov-tool
+./usr/bin/gprof
+./usr/bin/ld
+./usr/bin/ld.bfd
+./usr/bin/nm
+./usr/bin/objcopy
+./usr/bin/objdump
+./usr/bin/ranlib
+./usr/bin/readelf
+./usr/bin/size
+./usr/bin/strings
+./usr/bin/strip
+./usr/bin/x86_64-unknown-oxidebsd-*
+./usr/include/c++/16.2.0
+./usr/include/c++/16.2.0/**
+./usr/lib/libstdc++.a
+./usr/lib/libstdc++exp.a
+./usr/lib/libsupc++.a
+./usr/lib/gcc
+./usr/lib/gcc/**
+./usr/libexec/gcc
+./usr/libexec/gcc/**
+./usr/x86_64-unknown-oxidebsd
+./usr/x86_64-unknown-oxidebsd/**
+./etc/mtree/gcc.mtree

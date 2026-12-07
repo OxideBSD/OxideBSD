@@ -114,7 +114,6 @@
 ./usr/bin/sort type=file hardlink=./usr/libexec/busybox
 ./usr/bin/uniq type=file hardlink=./usr/libexec/busybox
 ./bin/kill type=file src=artifact:OXFS_KILL_ELF_PATH
-./usr/bin/ar type=file hardlink=./usr/libexec/busybox
 ./usr/bin/awk type=file hardlink=./usr/libexec/busybox
 ./usr/bin/base64 type=file hardlink=./usr/libexec/busybox
 ./usr/bin/arch type=file hardlink=./usr/libexec/busybox
@@ -243,7 +242,6 @@
 ./usr/bin/split type=file hardlink=./usr/libexec/busybox
 ./usr/bin/ssl_client type=file hardlink=./usr/libexec/busybox
 ./usr/bin/stat type=file hardlink=./usr/libexec/busybox
-./usr/bin/strings type=file hardlink=./usr/libexec/busybox
 ./bin/stty type=file src=artifact:OXFS_STTY_ELF_PATH
 ./usr/bin/sudo type=file src=artifact:OXFS_SUDO_ELF_PATH mode=4755
 ./usr/bin/su type=file src=artifact:OXFS_SUDO_RS_SU_ELF_PATH mode=4755
@@ -668,6 +666,9 @@
 ./usr/lib/clang type=dir
 ./usr/lib/clang/23 type=dir
 ./usr/lib/clang/23 type=tree src=gen:CLANG_RESOURCE_FILES
+# GCC and GNU binutils (build_gcc.rs): the `gcc` set.
+./usr type=tree src=gen:GCC_FILES
+./usr type=tree src=gen:GCC_LINKS
 ./usr/tests/dynlink type=dir
 ./usr/tests/dynlink/dynlink-smoke type=file src=artifact:OXFS_DYNLINK_SMOKE_ELF_PATH
 ./usr/tests/dynlink/dynlink-pie-smoke type=file src=artifact:OXFS_DYNLINK_PIE_SMOKE_ELF_PATH

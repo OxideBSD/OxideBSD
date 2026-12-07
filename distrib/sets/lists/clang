@@ -4,22 +4,19 @@
 # an exact path over any pattern, then the longer pattern. A path no list claims, or two claim
 # equally, fails the build.
 #
-# clang: the compiler, linker, headers and libraries to build programs with; optional.
+# clang: Clang/LLVM, lld and libc++; optional, with comp.
 ./usr/bin/clang
 ./usr/bin/clang++
 ./usr/bin/ld.lld
-./usr/include
-./usr/include/**
-./usr/lib/*.a
-./usr/lib/*.o
-./usr/lib/libc.so
-./usr/lib/libgcc_s.so
+./usr/include/c++/v1
+./usr/include/c++/v1/**
+./usr/include/x86_64-unknown-oxidebsd-musl
+./usr/include/x86_64-unknown-oxidebsd-musl/**
+./usr/lib/libc++.a
+./usr/lib/libc++abi.a
+./usr/lib/libc++experimental.a
 ./usr/lib/clang
 ./usr/lib/clang/**
-./usr/lib/cmake
-./usr/lib/cmake/**
-./usr/lib/pkgconfig
-./usr/lib/pkgconfig/**
 ./usr/share/examples
 ./usr/share/examples/**
 ./etc/mtree/clang.mtree

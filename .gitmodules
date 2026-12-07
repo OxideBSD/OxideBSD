@@ -46,3 +46,24 @@
 	path = external/bsd/zstd
 	url = https://github.com/OxideBSD/zstd-oxidebsd.git
 	branch = oxidebsd
+[submodule "external/gpl3/gcc"]
+	path = external/gpl3/gcc
+	url = https://github.com/OxideBSD/gcc-oxidebsd.git
+	branch = oxidebsd
+	shallow = true
+[submodule "external/gpl3/binutils"]
+	path = external/gpl3/binutils
+	url = https://github.com/OxideBSD/binutils-oxidebsd.git
+	branch = oxidebsd
+[submodule "external/lgpl3/gmp"]
+	path = external/lgpl3/gmp
+	url = https://github.com/OxideBSD/gmp-oxidebsd.git
+	branch = oxidebsd
+[submodule "external/lgpl3/mpfr"]
+	path = external/lgpl3/mpfr
+	url = https://github.com/OxideBSD/mpfr-oxidebsd.git
+	branch = oxidebsd
+[submodule "external/lgpl3/mpc"]
+	path = external/lgpl3/mpc
+	url = https://github.com/OxideBSD/mpc-oxidebsd.git
+	branch = oxidebsd

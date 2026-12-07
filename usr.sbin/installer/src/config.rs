@@ -243,7 +243,16 @@ pub fn parse_sets(s: &str) -> Vec<String> {
             sets.push(w.to_string());
         }
     }
+    add_required_sets(&mut sets);
     sets
+}
+
+/// A compiler set needs `comp` (the headers and libraries): added after `base` if missing.
+pub fn add_required_sets(sets: &mut Vec<String>) {
+    let compiler = sets.iter().any(|s| s == "clang.tar.zst" || s == "gcc.tar.zst");
+    if compiler && !sets.iter().any(|s| s == "comp.tar.zst") {
+        sets.insert(sets.len().min(1), "comp.tar.zst".to_string());
+    }
 }
 
 /// Splits an `installerconfig` into its preamble and the script after `#!/bin/sh`.
@@ -323,7 +332,8 @@ mod tests {
 
     #[test]
     fn sets_and_script() {
-        assert_eq!(parse_sets("clang.tar.zst base.tar.zst"), ["base.tar.zst", "clang.tar.zst"]);
+        assert_eq!(parse_sets("clang.tar.zst base.tar.zst"), ["base.tar.zst", "comp.tar.zst", "clang.tar.zst"]);
+        assert_eq!(parse_sets("comp.tar.zst gcc.tar.zst"), ["base.tar.zst", "comp.tar.zst", "gcc.tar.zst"]);
         assert_eq!(parse_sets(""), ["base.tar.zst"]);
         let (pre, script) = split("PARTITIONS=DEFAULT\n#!/bin/sh\necho hi\n");
         assert_eq!(pre, "PARTITIONS=DEFAULT\n");

@@ -336,8 +336,9 @@ fn dedupe(uses: &mut [Option<Use>], k: usize) {
 }
 
 const HELP_SETS: &str = "The parts of OxideBSD to install, from the install medium: base is the \
-    system itself and always goes in; clang is the C and C++ compilers (clang, lld, the headers); \
-    tests are the test programs. Sizes are compressed.";
+    system itself and always goes in; clang (with lld) and gcc (with GNU binutils) are C and C++ \
+    compilers, and either brings comp, the headers and libraries; tests are the test programs. \
+    Sizes are compressed.";
 
 fn sets(ui: &Ui, cfg: &mut Config) -> Flow {
     ui.gauge("Sets", "Looking for the install medium", 0);
@@ -363,6 +364,7 @@ fn sets(ui: &Ui, cfg: &mut Config) -> Flow {
         return Flow::Back;
     }
     cfg.sets = found.iter().zip(&items).filter(|(_, c)| c.on).map(|(s, _)| s.file.clone()).collect();
+    crate::config::add_required_sets(&mut cfg.sets);
     Flow::Next
 }
 

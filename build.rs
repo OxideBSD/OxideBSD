@@ -116,6 +116,9 @@ fn write_toolchain_bin(musl_sysroot: &Path, llvm_host_build: &Path) {
 // BusyBox (`build_busybox.rs`).
 include!("build_busybox.rs");
 
+// GCC and GNU binutils, the `gcc` dist set (OxideBSD-doc GCC.md).
+include!("build_gcc.rs");
+
 // The install step: dist sets and the system's images (RAM_FLOOR.md §4.3-4.4).
 include!("build_install.rs");
 
@@ -411,6 +414,7 @@ fn main() {
     build_userland_crate("fd-syscall-smoke", "FD_SYSCALL_SMOKE_ELF_PATH");
     build_userland_crate("tty-syscall-smoke", "TTY_SYSCALL_SMOKE_ELF_PATH");
     build_userland_crate("ninja-syscall-smoke", "NINJA_SYSCALL_SMOKE_ELF_PATH");
+    build_userland_crate("gcc-syscall-smoke", "GCC_SYSCALL_SMOKE_ELF_PATH");
     build_userland_crate("sh-syscall-smoke", "SH_SYSCALL_SMOKE_ELF_PATH");
     build_userland_crate("rc-syscall-smoke", "RC_SYSCALL_SMOKE_ELF_PATH");
     build_userland_crate("syslog-syscall-smoke", "SYSLOG_SYSCALL_SMOKE_ELF_PATH");
@@ -830,6 +834,7 @@ fn main() {
     let lld_elf_path = llvm_target_build.join("bin/lld");
     let clang_runtime_manifest_path = write_clang_runtime_manifest(&llvm_target_build);
     let libcxx_runtime_manifest_path = write_libcxx_runtime_manifest(&llvm_host_build);
+    let gcc_manifest_path = write_gcc_manifest(&build_gcc_toolchain(&musl_sysroot));
     let bmake_elf_path = build_bmake(&musl_sysroot);
     let bmake_mk_manifest_path = write_bmake_mk_manifest();
     // `/sbin/zstd`, static, so a set archive can be unpacked before `/usr` exists
@@ -1100,6 +1105,7 @@ fn main() {
             "MUSL_RUNTIME_MANIFEST_PATH",
             musl_runtime_manifest_path.to_str().unwrap(),
         ),
+        ("GCC_MANIFEST_PATH", gcc_manifest_path.to_str().unwrap()),
         (
             "CLANG_RUNTIME_MANIFEST_PATH",
             clang_runtime_manifest_path.to_str().unwrap(),

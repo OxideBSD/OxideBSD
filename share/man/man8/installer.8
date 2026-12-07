@@ -277,9 +277,15 @@ over the rest of the free space, at least 1 GiB.
 The sets, by file name:
 .Li base.tar.zst
 is always among them; also
-.Li clang.tar.zst
+.Li comp.tar.zst
+(headers and libraries),
+.Li clang.tar.zst ,
+.Li gcc.tar.zst
 and
 .Li tests.tar.zst .
+Either compiler set brings
+.Li comp.tar.zst
+with it.
 .It Ev HOSTNAME
 The new system's host name.
 .It Ev KEYMAP

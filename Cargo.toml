@@ -62,6 +62,7 @@ members = [
   "regress/fd-syscall-smoke",
   "regress/tty-syscall-smoke",
   "regress/ninja-syscall-smoke",
+  "regress/gcc-syscall-smoke",
   "regress/sh-syscall-smoke",
   "regress/rc-syscall-smoke",
   "regress/syslog-syscall-smoke",
@@ -484,6 +485,10 @@ harness = false
 
 [[test]]
 name = "ninja_syscall_smoke"
+harness = false
+
+[[test]]
+name = "gcc_syscall_smoke"
 harness = false
 
 [[test]]

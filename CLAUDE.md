@@ -45,8 +45,8 @@ required -- probe it and keep a fallback.
 - Userland: pid 1 is `/sbin/init` (`init(8)`: `/etc/rc`, then getty/login on the `/etc/ttys`
   terminals; the console is `insecure`: log in as `user`, then `sudo`/`su`, sudo-rs at
   `external/mit/sudo-rs`, `user` in `wheel`); OxideBSD's own `/bin/sh`
-  from `lib/libsh`; 96 BusyBox applets (one multi-call binary, all in `/usr`);
-  native PIE utilities over `lib/oxlibc`; on-target Clang/LLVM, bmake, ninja, ncurses, nano, nvi;
+  from `lib/libsh`; 94 BusyBox applets (one multi-call binary, all in `/usr`);
+  native PIE utilities over `lib/oxlibc`; on-target Clang/LLVM, GCC/binutils, bmake, ninja, ncurses, nano, nvi;
   a real `x86_64-unknown-oxidebsd` Rust `std` target. Layout: `hier(7)` (`share/man/man7/hier.7`).
 
 **Known deliberate gaps**: no module unload, no
@@ -445,6 +445,10 @@ log `unrecognized syscall number N` and return `ENOSYS`.
   `Triple::OxideBSD` toolchain driver; lld's `-m elf_x86_64_oxidebsd` emulation (OxideBSD's
   program header types, `0x6f78xxxx`). `build.rs` rebuilds on `clang/lib/Driver` and `lld/ELF`. The on-target toolchain's configure-args stamp and musl
   `libc.a` mtime decide relinks.
+- **GCC 16 / binutils** (`external/gpl3/*`, GMP/MPFR/MPC in `external/lgpl3`; `OxideBSD-doc/GCC.md`):
+  `scripts/build_gcc_toolchain.sh` via `build_gcc.rs` (cross in `toolchain/gcc`, native staged in
+  `target/gcc/stage`); a stage rebuilds only when a file in `GCC_SOURCE_STAMPS` changes. `libstdc++`
+  is static; `/lib/libgcc_s.so.1` stays LLVM's libunwind. Compilers need the `comp` set (headers, crt).
 - ncurses (`lib/ncurses`), bmake (`usr.bin/make`) are committed trees; nano, OpenVi, ninja are
   forks on `oxidebsd` branches. Make variable precedence matters: see `build_nvi`/`build_nano`.
 - Placement: `/bin` vs `/usr/bin` per `hier(7)`; per-binary inventory in `OxideBSD-doc/HIER.md`.

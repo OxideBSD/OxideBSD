@@ -10,7 +10,7 @@
 // `target/sets/<set>.tar.zst`, the distribution format.
 
 /// The dist sets, in the order an image is made from them.
-const SETS: [&str; 3] = ["base", "clang", "tests"];
+const SETS: [&str; 5] = ["base", "comp", "clang", "gcc", "tests"];
 
 /// What an installed path is.
 #[derive(Clone, Debug)]
@@ -717,7 +717,9 @@ fn write_manifest(sets: &std::collections::BTreeMap<String, &'static str>, sets_
         let entries = sets.values().filter(|s| **s == set).count();
         let (descr, on) = match set {
             "base" => ("Base system (MANDATORY)", "on"),
+            "comp" => ("Headers and libraries to compile with", "off"),
             "clang" => ("Clang/LLVM, the C and C++ toolchain", "off"),
+            "gcc" => ("GCC and GNU binutils", "off"),
             _ => ("The test programs", "off"),
         };
         text += &format!("{set}.tar.zst\t{digest}\t{entries}\t{set}\t\"{descr}\"\t{on}\n");
