@@ -61,10 +61,13 @@ user before large structural commitments.
 
 ## Toolchain
 
-- Nightly Rust pinned in `rust-toolchain.toml`. Load-bearing unstable features: `-Z build-std`,
-  `-Z json-target-spec`, `-Z panic-abort-tests`.
-- **`external/mit/rust` must sit on that nightly's exact commit** (`git_commit_hash` in
-  `static.rust-lang.org/dist/<date>/channel-rust-nightly.toml`). Bump both together, plus the libc
+- **Stable Rust, one per major release** (`rust-toolchain.toml`), unlocked with `RUSTC_BOOTSTRAP=1`
+  like the Linux kernel: **export it in your shell**, because cargo silently ignores `[unstable]`
+  without it (`.cargo/config.toml`'s `[env]` only reaches rustc, not cargo). The test scripts export
+  it themselves. Load-bearing unstable features: `-Z build-std`, `-Z json-target-spec`,
+  `-Z panic-abort-tests`. Between majors take only point releases.
+- **`external/mit/rust` must sit on that release's exact commit** (`git_commit_hash` in
+  `static.rust-lang.org/dist/channel-rust-<version>.toml`). Bump both together, plus the libc
   fork if std's required `libc` version moved.
 - Needs `qemu-system-x86_64` and OVMF (UEFI is the default firmware).
 - `.cargo/config.toml`: default target `x86_64-oxidebsd.json`, `runner = scripts/qemu_runner.sh`.

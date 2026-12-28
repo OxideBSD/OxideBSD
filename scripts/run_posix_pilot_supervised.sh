@@ -41,6 +41,8 @@
 # is. This script's own exclude list is a fast-iteration aid, not a permanent record.
 
 set -eu
+# Stable Rust + -Z flags (CLAUDE.md, Toolchain): cargo ignores [unstable] without this.
+export RUSTC_BOOTSTRAP=1
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"

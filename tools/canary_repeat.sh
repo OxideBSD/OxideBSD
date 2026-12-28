@@ -8,6 +8,8 @@
 # Per run, LOGDIR gets canary-<i>.log (the supervisor's output) and watch-<i>.log (tools/
 # watch_qemu_exit.sh's samples of QEMU after the pass). Ends with one line per run.
 set -u
+# Stable Rust + -Z flags (CLAUDE.md, Toolchain): cargo ignores [unstable] without this.
+export RUSTC_BOOTSTRAP=1
 cd "$(dirname "$0")/.." || exit 2
 n=${1:?usage: canary_repeat.sh N LOGDIR}
 dir=${2:?usage: canary_repeat.sh N LOGDIR}

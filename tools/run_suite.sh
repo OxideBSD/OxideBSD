@@ -10,6 +10,8 @@
 # own stall guard. Exits 0 only if every test passed.
 
 set -u
+# Stable Rust + -Z flags (CLAUDE.md, Toolchain): cargo ignores [unstable] without this.
+export RUSTC_BOOTSTRAP=1
 cd "$(dirname "$0")/.." || exit 2
 
 logdir=${1:-target/suite-logs}
