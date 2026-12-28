@@ -4178,6 +4178,32 @@ const POSIX_KNOWN_HANGS: &[&str] = &[
     // family. Neither excluded (both are normal, contained, non-hanging outcomes) or chased
     // further tonight -- noted here so a future "why did the canary tally shift slightly" isn't
     // mistaken for a new regression.
+    // `aio_fsync/{2-1,3-1,4-1,4-2,8-1,8-2,8-3,8-4,9-1}.c`: **ACCEPTED** (2026-12-28, user), a
+    // real deadlock in stock musl's `aio_cancel`, not an OxideBSD kernel bug. Each test does
+    // `aio_write`, then `aio_fsync`, then `close(fd)` with the operations still outstanding.
+    // `close` calls `__aio_close` -> `aio_cancel(fd, 0)`, which holds the queue lock (`q->lock`)
+    // while it waits for each cancelled worker thread to finish. The `aio_fsync` worker is parked
+    // in `pthread_cond_wait(&q->cond, &q->lock)` waiting for the earlier write, and cancelling a
+    // condition wait re-acquires the mutex *before* any cleanup handler runs: so it waits on the
+    // lock the canceller holds. The write worker's own `cleanup()` also needs that lock. Nothing
+    // moves, and `t0`'s `alarm(40)` can never rescue it: `aio_cancel` blocks every signal on the
+    // calling thread, so `SIGALRM` stays pending (the same on Linux). Proof: `/proc/<pid>/wchan`
+    // (temporarily extended with the futex key) showed all three threads of one process asleep,
+    // both workers on the one futex word that is `q->lock`'s, the main thread on a worker's
+    // `running` flag. Reported upstream on the musl list, 2025-10-22 ("Deadlock in
+    // aio_cancel()"; fix proposed there: drop the queue lock before waiting). Single-core,
+    // non-preemptive scheduling lands in the window every run; a multi-core system mostly doesn't.
+    // Not patched in the fork: the user decided to accept it. Excluded so a full pilot run doesn't
+    // spend 120 s of supervisor stall clock on each of nine files.
+    "aio_fsync/2-1.c",
+    "aio_fsync/3-1.c",
+    "aio_fsync/4-1.c",
+    "aio_fsync/4-2.c",
+    "aio_fsync/8-1.c",
+    "aio_fsync/8-2.c",
+    "aio_fsync/8-3.c",
+    "aio_fsync/8-4.c",
+    "aio_fsync/9-1.c",
 ];
 
 /// Walks `conformance/interfaces/` and returns every real assertion file's path relative to
@@ -4190,8 +4216,9 @@ const POSIX_KNOWN_HANGS: &[&str] = &[
 ///   unconditionally, adding no real signal. `sigaltstack/9-buildonly.c` is the one exception：
 ///   still excluded from *this* list, but built and seeded separately just below (`9-1.c`'s own
 ///   real assertion `execl()`s into it directly by its literal upstream path).
-/// - **`POSIX_KNOWN_HANGS`** above -- **empty again as of 2026-09-06** (kept as an array, not
-///   deleted, purely as a landing spot for the next real one). Every file this array or a fresh
+/// - **`POSIX_KNOWN_HANGS`** above -- **holds nine `aio_fsync/*` files as of 2026-12-28** (an
+///   accepted musl `aio_cancel` deadlock, see that entry); it was empty from 2026-09-06 until
+///   then, and stays an array as a landing spot for the next real one. Every other file this array or a fresh
 ///   full-corpus supervised run has ever flagged -- `fork/8-1.c`, `sched_yield/1-1.c`,
 ///   `pthread_attr_setstacksize/2-1.c`, `pthread_cancel/5-2.c`, `pthread_cond_timedwait/
 ///   {2-5,4-1}.c`, `shm_open/23-1.c` (a real global-fd-table-exhaustion cascade, fixed by moving
