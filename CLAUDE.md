@@ -157,6 +157,12 @@ No libtest. Tests boot in QEMU and report through `isa-debug-exit` (`sys/qemu.rs
   Staleness checks compare against `musl_sysroot/lib/libc.a`; a musl header change needs a
   BusyBox `O=` dir wipe.
 - `ccache` is used for BusyBox and the POSIX pilot when installed.
+- **The build machine's paths stay out of what ships** (`tools/leakscan.sh` must exit 0 on
+  `target/destdir`): Rust goes through `scripts/rustc-wrapper.sh` (`.cargo/config.toml`, and the std
+  crates' generated wrapper), C through `-ffile-prefix-map` (`file_prefix_map()`: musl-gcc.specs, the
+  clang wrappers, LLVM's cmake flags, `build_gcc_toolchain.sh`). Cargo doesn't fingerprint the wrapper:
+  after changing it, delete `target/*/…/build/*/*/fingerprint`. A port that records its compiler or
+  flags in the binary (OpenSSL) or builds in its source tree (vi) needs its own fix.
 
 ## Boot
 

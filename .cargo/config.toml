@@ -1,5 +1,9 @@
 [build]
 target = "x86_64-oxidebsd.json"
+# Maps the build machine's paths to /usr/src/oxidebsd etc. in every rustc this tree runs (the kernel,
+# its modules, userland); the std crates' own wrapper (build.rs) calls it too. Relative to this file's
+# directory's parent, like `runner` below.
+rustc-wrapper = "scripts/rustc-wrapper.sh"
 
 [alias]
 # `-vv` is the only verbosity level that shows a build script's own raw stdout (every `make`/

@@ -25,6 +25,9 @@ export MAKEFLAGS="-j$jobs"
 export PATH="$prefix/bin:$PATH"
 # musl guards its stack protector; configure only knows that of glibc.
 export gcc_cv_libc_provides_ssp=yes
+# What is built names this tree /usr/src/oxidebsd, not the build machine's path (__FILE__ in cc1's
+# and ld's diagnostics, libgcc's debug info; build.rs `SOURCE_DIR_IN_IMAGE`).
+map="-ffile-prefix-map=$root=/usr/src/oxidebsd"
 # A fresh checkout's time stamps are in no order: never regenerate autotools output (the trees
 # carry it), nor build info manuals.
 keep="ACLOCAL=true AUTOMAKE=true AUTOCONF=true AUTOHEADER=true MAKEINFO=true"
@@ -55,6 +58,14 @@ make_install() {
     run install.log make $keep "$@"
 }
 
+# strip_build_paths: in GCC's build directory, configured: the configure line the drivers print
+# for `gcc -v` ("Configured with:", gcc/configargs.h) names this tree /usr/src/oxidebsd, not the
+# build machine's path; the -ffile-prefix-map option's own left side reads BUILD_DIR.
+strip_build_paths() {
+    run configure-gcc.log make $keep configure-gcc
+    sed -i -e "s#-ffile-prefix-map=$root=#-ffile-prefix-map=BUILD_DIR=#g" -e "s#$root#/usr/src/oxidebsd#g" gcc/configargs.h
+}
+
 # What the cross and the native GCC share: C and C++, the runtime static (/lib/libgcc_s.so.1 is
 # LLVM's libunwind), hardened defaults, the permanent x86-64-v1 baseline.
 gcc_flags="--enable-languages=c,c++ --enable-threads=posix --disable-shared --disable-multilib
@@ -69,11 +80,13 @@ case $stage in
 cross)
     echo "== cross binutils"
     in_dir "$work/binutils-cross" "$binutils_src/configure" --target=$target --prefix="$prefix" \
-        --with-sysroot="$sysroot" $binutils_flags
+        --with-sysroot="$sysroot" $binutils_flags CFLAGS="-g -O2 $map" CXXFLAGS="-g -O2 $map"
     make_install install
     echo "== cross gcc"
     in_dir "$work/gcc-cross" "$gcc_src/configure" --target=$target --prefix="$prefix" \
-        --with-sysroot="$sysroot" --with-native-system-header-dir=/include $gcc_flags
+        --with-sysroot="$sysroot" --with-native-system-header-dir=/include $gcc_flags \
+        CFLAGS="-g -O2 $map" CXXFLAGS="-g -O2 $map" \
+        CFLAGS_FOR_TARGET="-g -O2 $map" CXXFLAGS_FOR_TARGET="-g -O2 $map"
     make_install install
     ;;
 native)
@@ -87,7 +100,7 @@ native)
     echo "== binutils"
     in_dir "$work/binutils" "$binutils_src/configure" --build="$build" --host=$target \
         --target=$target --prefix=/usr --disable-shared --disable-plugins $binutils_flags \
-        CFLAGS=-O2 CXXFLAGS=-O2
+        CFLAGS="-O2 $map" CXXFLAGS="-O2 $map"
     make_install DESTDIR="$work/stage" install-strip
 
     # GMP, MPFR and MPC are static libraries only GCC links, configured as for any musl system
@@ -100,7 +113,7 @@ native)
         in_dir "$work/$name" "$root/external/lgpl3/$name/configure" --build="$build" \
             --host=x86_64-unknown-linux-musl --prefix="$work/deps" --disable-shared \
             --enable-static CC=$target-gcc AR=$target-ar RANLIB=$target-ranlib NM=$target-nm \
-            CFLAGS="-O2 -std=gnu17" "$@"
+            CFLAGS="-O2 -std=gnu17 $map" "$@"
         make_install install
     }
     dep gmp
@@ -111,7 +124,9 @@ native)
     in_dir "$work/gcc" "$gcc_src/configure" --build="$build" --host=$target --target=$target \
         --prefix=/usr --with-build-sysroot="$work/sysroot" --with-gmp="$work/deps" \
         --with-mpfr="$work/deps" --with-mpc="$work/deps" --disable-plugin --enable-host-pie \
-        --enable-host-bind-now $gcc_flags CFLAGS=-O2 CXXFLAGS=-O2
+        --enable-host-bind-now $gcc_flags CFLAGS="-O2 $map" CXXFLAGS="-O2 $map" \
+        CFLAGS_FOR_TARGET="-g -O2 $map" CXXFLAGS_FOR_TARGET="-g -O2 $map"
+    strip_build_paths
     make_install DESTDIR="$work/stage" install-strip
     ;;
 *)

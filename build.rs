@@ -79,6 +79,16 @@ fn toolchain_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("toolchain")
 }
 
+/// What this source tree is called in everything we ship (`__FILE__`, panic locations, debug
+/// info): never the build machine's own path. C compilers get `file_prefix_map()`; Rust's side is
+/// `scripts/rustc-wrapper.sh`. `tools/leakscan.sh` checks the install tree for what got through.
+const SOURCE_DIR_IN_IMAGE: &str = "/usr/src/oxidebsd";
+
+/// The `-ffile-prefix-map` option (GCC and Clang) that maps this tree to `SOURCE_DIR_IN_IMAGE`.
+fn file_prefix_map() -> String {
+    format!("-ffile-prefix-map={}={SOURCE_DIR_IN_IMAGE}", env!("CARGO_MANIFEST_DIR"))
+}
+
 /// `toolchain/bin`'s compiler names (see `toolchain_dir`): `cc` and `gcc` are `musl-gcc` (the host
 /// GCC with musl's specs), `clang`, `clang++` the host Clang aimed at OxideBSD and the sysroot, and
 /// `ld.lld` its linker. Rewritten when their content changes.
@@ -103,9 +113,10 @@ fn write_toolchain_bin(musl_sysroot: &Path, llvm_host_build: &Path) {
         write_script(
             &format!("{prefix}-{name}"),
             format!(
-                "#!/bin/sh\nexec \"{}\" --target={CLANG_TARGET_TRIPLE} --sysroot=\"{}\" \"$@\"\n",
+                "#!/bin/sh\nexec \"{}\" --target={CLANG_TARGET_TRIPLE} --sysroot=\"{}\" {} \"$@\"\n",
                 llvm_host_build.join("bin").join(name).display(),
-                musl_sysroot.display()
+                musl_sysroot.display(),
+                file_prefix_map()
             ),
         );
     }
@@ -1332,8 +1343,13 @@ fn build_musl_sysroot() -> PathBuf {
         .unwrap_or_else(|e| panic!("failed to run musl-gcc.specs.sh: {e}"));
     assert!(output.status.success(), "musl-gcc.specs.sh failed: {}", output.status);
     let specs = sysroot.join("lib/musl-gcc.specs");
-    if std::fs::read(&specs).ok().as_deref() != Some(output.stdout.as_slice()) {
-        std::fs::write(&specs, &output.stdout).expect("writing musl-gcc.specs");
+    // Every program musl-gcc builds maps this tree's path (`file_prefix_map`): the cc1 spec reaches
+    // cc1plus too. The specs file is an input of what is built with it, so this also rebuilds them.
+    let specs_text = String::from_utf8(output.stdout).expect("musl-gcc.specs is not UTF-8");
+    let with_map = specs_text.replacen("*cc1:\n%(cc1_cpu)", &format!("*cc1:\n%(cc1_cpu) {}", file_prefix_map()), 1);
+    assert_ne!(with_map, specs_text, "musl-gcc.specs has no *cc1 spec to add -ffile-prefix-map to");
+    if std::fs::read(&specs).ok().as_deref() != Some(with_map.as_bytes()) {
+        std::fs::write(&specs, with_map.as_bytes()).expect("writing musl-gcc.specs");
     }
 
     sysroot
@@ -1523,8 +1539,11 @@ fn dir_entry_names(dir: &Path) -> Vec<String> {
 fn write_oxidebsd_rustc_wrapper(sysroot: &Path) -> PathBuf {
     let path = toolchain_dir().join("bin/oxidebsd-rustc-wrapper");
     std::fs::create_dir_all(path.parent().unwrap()).expect("failed to create toolchain/bin");
+    // `scripts/rustc-wrapper.sh <rustc> <args>` maps the build machine's paths (and takes the real
+    // rustc first, as this script's caller passes it).
     let script = format!(
-        "#!/bin/sh\nreal_rustc=\"$1\"\nshift\nexec \"$real_rustc\" --sysroot=\"{}\" \"$@\"\n",
+        "#!/bin/sh\nreal_rustc=\"$1\"\nshift\nexec \"{}/scripts/rustc-wrapper.sh\" \"$real_rustc\" --sysroot=\"{}\" \"$@\"\n",
+        env!("CARGO_MANIFEST_DIR"),
         sysroot.display()
     );
     std::fs::write(&path, script).expect("failed to write toolchain/bin/oxidebsd-rustc-wrapper");
@@ -2356,7 +2375,7 @@ fn build_llvm_target_runtimes(host_build: &Path, musl_sysroot: &Path) {
             .arg(format!("-DCMAKE_ASM_COMPILER_TARGET={CLANG_TARGET_TRIPLE}"))
             .arg(format!("-DCMAKE_SYSROOT={}", musl_sysroot.display()))
             .args([
-                "-DCMAKE_C_FLAGS=-static",
+                format!("-DCMAKE_C_FLAGS=-static {}", file_prefix_map()).as_str(),
                 "-DCOMPILER_RT_BUILD_BUILTINS=ON",
                 "-DCOMPILER_RT_BUILD_SANITIZERS=OFF",
                 "-DCOMPILER_RT_BUILD_XRAY=OFF",
@@ -2405,8 +2424,8 @@ fn build_llvm_target_runtimes(host_build: &Path, musl_sysroot: &Path) {
         .arg(format!("-DLLVM_RUNTIME_TARGETS={CLANG_TARGET_TRIPLE}"))
         .arg(format!("-D{p}CMAKE_SYSROOT={}", musl_sysroot.display()))
         .arg(format!("-D{p}CMAKE_BUILD_TYPE=MinSizeRel"))
-        .arg(format!("-D{p}CMAKE_C_FLAGS=-static"))
-        .arg(format!("-D{p}CMAKE_CXX_FLAGS=-static"))
+        .arg(format!("-D{p}CMAKE_C_FLAGS=-static {}", file_prefix_map()))
+        .arg(format!("-D{p}CMAKE_CXX_FLAGS=-static {}", file_prefix_map()))
         .arg(format!("-D{p}LIBCXX_ENABLE_SHARED=OFF"))
         .arg(format!("-D{p}LIBCXX_ENABLE_STATIC=ON"))
         .arg(format!("-D{p}LIBCXX_ENABLE_FILESYSTEM=ON"))
@@ -2502,8 +2521,8 @@ fn build_llvm_target_toolchain(host_build: &Path, musl_sysroot: &Path) -> PathBu
         format!("-DCMAKE_CXX_COMPILER_TARGET={CLANG_TARGET_TRIPLE}"),
         format!("-DCMAKE_ASM_COMPILER_TARGET={CLANG_TARGET_TRIPLE}"),
         format!("-DCMAKE_SYSROOT={}", musl_sysroot.display()),
-        "-DCMAKE_C_FLAGS=-static -fuse-ld=lld".into(),
-        "-DCMAKE_CXX_FLAGS=-static -fuse-ld=lld".into(),
+        format!("-DCMAKE_C_FLAGS=-static -fuse-ld=lld {}", file_prefix_map()),
+        format!("-DCMAKE_CXX_FLAGS=-static -fuse-ld=lld {}", file_prefix_map()),
         "-DCMAKE_EXE_LINKER_FLAGS=-static -fuse-ld=lld".into(),
         "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY".into(),
         "-DCMAKE_CROSSCOMPILING=TRUE".into(),
@@ -2779,7 +2798,7 @@ fn build_bmake(musl_sysroot: &Path) -> PathBuf {
         .filter_map(|(_, abs)| std::fs::metadata(abs).and_then(|m| m.modified()).ok())
         .max()
         .unwrap_or(std::time::SystemTime::now());
-    let floor = musl_mtime.max(src_mtime).max(recipe_mtime("bmake", "dynamic-pie"));
+    let floor = musl_mtime.max(src_mtime).max(recipe_mtime("bmake", "dynamic-pie-file-prefix-map"));
     if std::fs::metadata(&bin)
         .and_then(|m| m.modified())
         .is_ok_and(|m| m >= floor)
@@ -2849,7 +2868,8 @@ fn build_zstd(cc: &Path, link_args: &[&str], out: &Path, extra_input: Option<&Pa
         .chain(extra_input)
         .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
         .max()
-        .unwrap();
+        .unwrap()
+        .max(recipe_mtime("zstd", "file-prefix-map"));
     if std::fs::metadata(out).and_then(|m| m.modified()).is_ok_and(|m| m >= newest) {
         return out.to_path_buf();
     }
@@ -3028,7 +3048,7 @@ fn build_ncurses(musl_sysroot: &Path) -> PathBuf {
         .filter_map(|(_, abs)| std::fs::metadata(abs).and_then(|m| m.modified()).ok())
         .max()
         .unwrap_or(std::time::SystemTime::now());
-    let floor = musl_mtime.max(src_mtime).max(recipe_mtime("ncurses", "pie"));
+    let floor = musl_mtime.max(src_mtime).max(recipe_mtime("ncurses", "pie-file-prefix-map"));
     if std::fs::metadata(&lib)
         .and_then(|m| m.modified())
         .is_ok_and(|m| m >= floor)
@@ -3090,6 +3110,17 @@ fn build_ncurses(musl_sysroot: &Path) -> PathBuf {
         .status()
         .unwrap_or_else(|e| panic!("failed to run make install for ncurses: {e}"));
     assert!(status.success(), "ncurses install failed: {status}");
+
+    // The headers say in a comment which paths MKkey_defs.sh was given: the build machine's.
+    for header in ["include/curses.h", "include/ncurses.h"] {
+        let path = sysroot.join(header);
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let fixed = text.replace(manifest_dir, SOURCE_DIR_IN_IMAGE);
+            if fixed != text {
+                std::fs::write(&path, fixed).unwrap_or_else(|e| panic!("writing {}: {e}", path.display()));
+            }
+        }
+    }
 
     assert!(lib.exists(), "ncurses build produced no libncursesw.a");
     sysroot
@@ -3450,6 +3481,8 @@ fn build_openssl(musl_sysroot: &Path) -> OpensslBuild {
         mtime(&musl_sysroot.join("lib/libc.a")),
         mtime(&musl_sysroot.join("lib/libc.so")),
         mtime(&musl_sysroot.join("lib/musl-gcc.specs")),
+        // The recipe: `CC` below names the compiler without its path.
+        Some(recipe_mtime("openssl", "cc-by-name")),
     ]
     .into_iter()
     .flatten()
@@ -3462,8 +3495,19 @@ fn build_openssl(musl_sysroot: &Path) -> OpensslBuild {
     // wouldn't relink for a change in them.
     // The source's own version is part of it as well: after an update, an old build directory's
     // `make` reruns its own `configdata.pm -r` (without the `CC` set below) and fails.
+    // `CC` names the compiler without its directory (found through `PATH`): OpenSSL records the
+    // compiler command in libcrypto (`OpenSSL_version(OPENSSL_CFLAGS)`), and a path there is the
+    // build machine's.
+    let mut cc_words = compiler_invocation(&musl_sysroot.join("bin/musl-gcc"));
+    *cc_words.last_mut().unwrap() = "musl-gcc".to_string();
+    let cc = cc_words.join(" ");
+    let path_env = format!(
+        "{}:{}",
+        musl_sysroot.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
     let stamp_contents = format!(
-        "{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\nCC={cc}",
         CONFIGURE_ARGS.join(" "),
         std::fs::read_to_string(&target_conf).expect("reading secure/lib/libcrypto/oxidebsd.conf"),
         std::fs::read_to_string(musl_sysroot.join("lib/musl-gcc.specs")).unwrap_or_default(),
@@ -3479,7 +3523,8 @@ fn build_openssl(musl_sysroot: &Path) -> OpensslBuild {
             .arg("oxidebsd-x86_64")
             .arg(format!("--config={}", target_conf.display()))
             .args(CONFIGURE_ARGS)
-            .env("CC", compiler_invocation(&musl_sysroot.join("bin/musl-gcc")).join(" "))
+            .env("CC", &cc)
+            .env("PATH", &path_env)
             .stdout(std::process::Stdio::null())
             .status()
             .unwrap_or_else(|e| panic!("failed to run OpenSSL's Configure (is perl installed?): {e}"));
@@ -3489,6 +3534,7 @@ fn build_openssl(musl_sysroot: &Path) -> OpensslBuild {
 
     let status = Command::new("make")
         .current_dir(&build)
+        .env("PATH", &path_env)
         .args(["-j", &build_jobs().to_string()])
         .stdout(std::process::Stdio::null())
         .status()
@@ -3674,7 +3720,7 @@ fn build_nvi(musl_sysroot: &Path, ncurses_sysroot: &Path) -> PathBuf {
         .filter_map(|(_, abs)| std::fs::metadata(abs).and_then(|m| m.modified()).ok())
         .max()
         .unwrap_or(std::time::SystemTime::now());
-    let floor = musl_mtime.max(ncurses_mtime).max(src_mtime).max(recipe_mtime("vi", "static-pie"));
+    let floor = musl_mtime.max(ncurses_mtime).max(src_mtime).max(recipe_mtime("vi", "static-pie-file-prefix-map"));
     if std::fs::metadata(&bin)
         .and_then(|m| m.modified())
         .is_ok_and(|m| m >= floor)
@@ -3685,6 +3731,13 @@ fn build_nvi(musl_sysroot: &Path, ncurses_sysroot: &Path) -> PathBuf {
     let _ = std::fs::remove_file(&bin);
     let musl_gcc = musl_sysroot.join("bin/musl-gcc");
     let jobs = build_jobs();
+    // Builds in its source tree: an old object file keeps the flags it was compiled with.
+    let _ = Command::new("make")
+        .current_dir(&src)
+        .arg("clean")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
     let status = Command::new("make")
         .current_dir(&src)
         .env(
@@ -3778,9 +3831,10 @@ fn build_ninja(host_build: &Path, musl_sysroot: &Path) -> PathBuf {
     std::fs::copy(src.join("Makefile.oxidebsd"), build_dir.join("Makefile.oxidebsd"))
         .expect("failed to copy usr.bin/ninja/Makefile.oxidebsd");
     let cxx = format!(
-        "{} --target={CLANG_TARGET_TRIPLE} --sysroot={} -fPIE",
+        "{} --target={CLANG_TARGET_TRIPLE} --sysroot={} -fPIE {}",
         host_build.join("bin/clang++").display(),
-        musl_sysroot.display()
+        musl_sysroot.display(),
+        file_prefix_map()
     );
     let status = Command::new("make")
         .current_dir(&build_dir)
