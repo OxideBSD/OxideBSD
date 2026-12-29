@@ -57,6 +57,8 @@ user before large structural commitments.
 ## Git workflow
 
 - Work directly on `master`; no feature branches. `v0.2.x` still gets fixes; `v0.1.x` is EOL.
+- **Master is frozen from `v0.3.0-rc1`** (2026-12-29): bug fixes only, no new features, until 0.3.0. The
+  release key signs `SHA256SUMS` and the tags (`OxideBSD-doc/SIGNING.md`); never put it under `~/.claude`.
 - Commit before a risky change. Never `git stash`; read old versions with `git show <rev>:<path>`.
 
 ## Toolchain
