@@ -7,7 +7,13 @@
 //! `catch_unwind`; a watchdog thread aborts on a call that takes longer than `HANG_SECS`. Fixed
 //! seed, so a run repeats. A failing input is written to `$HOSTFUZZ_OUT` (default `./findings`).
 //!
-//! `cargo run --release -- [target|all] [iterations] [seed]`
+//! Build from outside the repo (the repo's `.cargo/config.toml` forces the OxideBSD target and
+//! build-std, which a host tool can't use; cargo reads config from the working directory):
+//!
+//!     cd /tmp && RUSTC_BOOTSTRAP=1 cargo build --release --manifest-path <repo>/tools/hostfuzz/Cargo.toml --target-dir /tmp/hostfuzz-target
+//!     cd <repo>/tools/hostfuzz && /tmp/hostfuzz-target/release/hostfuzz [target|all] [iterations] [seed]
+//!
+//! (Run from `tools/hostfuzz`: the oxdoc seeds are read from `../../share/man`.)
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
