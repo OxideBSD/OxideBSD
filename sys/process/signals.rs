@@ -684,6 +684,10 @@ fn returns_to_user(proc: &Process) -> bool {
 }
 
 pub(crate) fn has_interrupting_signal(proc: &Process) -> bool {
+    // Doomed (`doom.rs`): a fatal signal or `exit_group` is waiting for this call to unwind.
+    if proc.doomed.is_some() {
+        return true;
+    }
     let mut pending = proc.pending_signals & !proc.blocked_signals;
     if pending == 0 {
         return false;
@@ -1518,6 +1522,9 @@ pub fn do_sigtimedwait(pid: Pid, mask_ptr: u64, info_ptr: u64, ts_ptr: u64) -> R
             }
             if crate::cpu::interrupts::ticks() >= deadline {
                 return Err(EAGAIN);
+            }
+            if proc.doomed.is_some() {
+                return Err(EINTR); // a fatal signal: unwind (`process::doom`)
             }
             proc.state =
                 ProcState::Blocked(BlockReason::WaitingForSpecificSignal(wait_set, deadline));

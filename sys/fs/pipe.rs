@@ -134,6 +134,9 @@ fn blocking_read(pipe_id: u64, uio: &mut Uio, real_fd: u64) -> i64 {
             // own doc comment for why this can't just return Ok(0)/EAGAIN instead).
             let caller = scheduler::current_pid();
             let mut table = process::table().lock();
+            if table.get(&caller).unwrap().doomed.is_some() {
+                return -(crate::syscall::EINTR as i64); // a fatal signal: unwind (`process::doom`)
+            }
             table.get_mut(&caller).unwrap().state =
                 ProcState::Blocked(BlockReason::WaitingForPipeData(pipe_id));
         } // every lock dropped before schedule() -- see process::table()'s own doc comment
@@ -212,6 +215,10 @@ fn write_into(pipe_id: u64, uio: &mut Uio, real_fd: u64) -> i64 {
             // that'll drain space) instead of growing the buffer without limit.
             let caller = scheduler::current_pid();
             let mut table = process::table().lock();
+            if table.get(&caller).unwrap().doomed.is_some() {
+                // A fatal signal: unwind (`process::doom`), keeping what was already written.
+                return if written > 0 { written as i64 } else { -(crate::syscall::EINTR as i64) };
+            }
             table.get_mut(&caller).unwrap().state =
                 ProcState::Blocked(BlockReason::WaitingForPipeSpace(pipe_id));
         } // every lock dropped before schedule() -- see process::table()'s own doc comment

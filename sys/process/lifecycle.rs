@@ -266,6 +266,9 @@ fn spawn_finish(
         on_altstack: false,
         // Not inherited -- see Process::preempted_resume's own doc comment.
         preempted_resume: None,
+        in_syscall: false,
+        doomed: None,
+        doomed_at: 0,
         estcpu: 0,
         pgid,
         sid: pid,
@@ -382,6 +385,9 @@ pub(crate) fn spawn_kernel_thread(func: usize, arg: usize, name: &[u8]) -> Resul
         altstack: AltStack::default(),
         on_altstack: false,
         preempted_resume: None,
+        in_syscall: false,
+        doomed: None,
+        doomed_at: 0,
         estcpu: 0,
         pgid: 0,
         sid: 0,
@@ -786,6 +792,9 @@ fn fork_impl(kind: ForkKind) -> Result<u64, u64> {
         on_altstack: false,
         // Not inherited -- see Process::preempted_resume's own doc comment.
         preempted_resume: None,
+        in_syscall: false,
+        doomed: None,
+        doomed_at: 0,
         estcpu: 0,
         pgid: parent_pgid,
         sid: parent_sid,
@@ -1063,6 +1072,9 @@ pub fn do_clone(flags: u64, newsp: u64, ptid: u64, ctid: u64) -> Result<u64, u64
         on_altstack: false,
         // Not inherited -- see Process::preempted_resume's own doc comment.
         preempted_resume: None,
+        in_syscall: false,
+        doomed: None,
+        doomed_at: 0,
         estcpu: 0,
         pgid: parent_pgid,
         sid: parent_sid,
@@ -1618,6 +1630,14 @@ fn exec_image(
         };
         elf.cache = exec_cache_entry(&file, &new_address_space);
         let entry = elf::load(&elf, &mut mapper, phys_offset, main_bias).map_err(|_| ENOEXEC)?;
+        // W^X (THREAT_MODEL.md §3.3): an image with a writable and executable page, or asking for
+        // an executable stack, runs only if it is `wxneeded` on a `wxallowed` mount, as `mmap` and
+        // `mprotect` require (`mm::check_wx`). Found by the leak check's mutated-ELF workload.
+        let wx_ok = elf.wxneeded() && file.wxallowed;
+        if !wx_ok && elf.wx_conflict(main_bias) {
+            crate::serial_println!("[wx] pid {}: image has a writable and executable page: not run", caller_pid);
+            return Err(crate::syscall::ENOTSUP);
+        }
 
         // A real PT_INTERP dynamic linker, if the binary carries one, gets loaded into the same
         // not-yet-active address space right here, immediately after the main binary's own segments --
@@ -1641,6 +1661,10 @@ fn exec_image(
             interp_elf.cache = exec_cache_entry(&interp_file, &new_address_space);
             let interp_entry =
                 elf::load(&interp_elf, &mut mapper, phys_offset, INTERP_LOAD_BASE).map_err(|_| ENOEXEC)?;
+            if !wx_ok && interp_elf.wx_conflict(INTERP_LOAD_BASE) {
+                crate::serial_println!("[wx] pid {}: interpreter has a writable and executable page: not run", caller_pid);
+                return Err(crate::syscall::ENOTSUP);
+            }
             crate::process::mm::record_segments(&mut new_address_space.vm(), &interp_elf, INTERP_LOAD_BASE);
             jump_entry = interp_entry;
             interp_base = Some(INTERP_LOAD_BASE);
@@ -1656,12 +1680,12 @@ fn exec_image(
             .sum();
         let stack_pages = user_stack_eager_pages(arg_bytes)?;
         let mapped_pages =
-            map_user_stack(&mut mapper, stack_top, stack_pages, elf.exec_stack()).map_err(|_| ENOMEM)?;
+            map_user_stack(&mut mapper, stack_top, stack_pages, elf.exec_stack() && wx_ok).map_err(|_| ENOMEM)?;
         crate::process::fault_trampoline::map(&mut mapper, phys_offset).map_err(|_| ENOMEM)?;
         {
             let mut vm = new_address_space.vm();
             crate::process::mm::record_segments(&mut vm, &elf, main_bias);
-            crate::process::mm::record_exec_tail(&mut vm, elf.exec_stack());
+            crate::process::mm::record_exec_tail(&mut vm, elf.exec_stack() && wx_ok);
         }
         Ok((main_bias, jump_entry, interp_base, stack_top, stack_pages, mapped_pages))
     })();
@@ -1959,6 +1983,10 @@ pub fn do_wait4(
                 } else {
                     Some(target_pid as u64)
                 };
+                // A fatal signal is waiting for this call to unwind (`doom.rs`).
+                if table.get(&caller_pid).unwrap().doomed.is_some() {
+                    return Err(crate::syscall::EINTR);
+                }
                 table.get_mut(&caller_pid).unwrap().state =
                     ProcState::Blocked(BlockReason::WaitingForChild(target));
                 None
@@ -2108,24 +2136,44 @@ pub(crate) fn terminate_thread_group(target_pid: Pid, code: i32) {
         crate::fs::fslock::defer_termination(target_pid, code);
         return;
     }
-    let siblings: Vec<Pid> = {
+    // Every member but the leader first, then the leader (`doom.rs`): a member inside a system
+    // call is doomed and unwinds, so it may die after this returns, and the leader then waits.
+    let me = scheduler::current_pid();
+    let members: Vec<Pid> = {
         let table = PROCESS_TABLE.lock();
         table
             .iter()
             .filter(|&(&pid, proc)| {
-                pid != target_pid
-                    && proc.tgid == tgid
-                    && !matches!(proc.state, ProcState::Zombie(_))
+                proc.tgid == tgid && pid != tgid && !matches!(proc.state, ProcState::Zombie(_))
             })
             .map(|(&pid, _)| pid)
             .collect()
     };
-    for pid in siblings.into_iter().chain(core::iter::once(target_pid)) {
-        if pid != tgid {
+    let mut later = false;
+    for pid in members {
+        if pid == me {
             terminate_process(pid, code);
+        } else {
+            later |= doom::end_or_doom(pid, code, me, false);
         }
     }
-    terminate_process(tgid, code);
+    if tgid == me {
+        if later {
+            // Waiting for the doomed threads means yielding: only from inside a system call. From
+            // an interrupt (Ctrl+C) the leader is doomed too and ends at its next kernel entry.
+            if doom::in_syscall(me) {
+                doom::wait_for_threads(tgid);
+                terminate_process(tgid, code);
+            } else {
+                doom::end_or_doom(tgid, code, 0, true);
+            }
+        } else {
+            terminate_process(tgid, code);
+        }
+    } else {
+        // A leader that must outlive its dying threads is doomed even from ring 3.
+        doom::end_or_doom(tgid, code, me, later);
+    }
 }
 
 /// The actual state transition `do_exit` (the caller terminating itself) and `do_kill` (one

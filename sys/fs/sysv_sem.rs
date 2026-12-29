@@ -464,6 +464,9 @@ fn do_semop_impl(semid: i32, ops: &[RawSembuf], deadline: u64) -> Result<u64, u6
                 let waiting_for_zero = op.sem_op == 0;
                 let semnum = op.sem_num;
                 let mut table = process::table().lock();
+                if table.get(&caller).unwrap().doomed.is_some() {
+                    return Err(crate::syscall::EINTR); // a fatal signal: unwind (`process::doom`)
+                }
                 table.get_mut(&caller).unwrap().state = ProcState::Blocked(
                     BlockReason::WaitingForSemOp(semid as u64, semnum, waiting_for_zero, deadline),
                 );

@@ -186,7 +186,7 @@ pub(crate) fn queue_thread_reap(pid: Pid, kind: ReapKind) {
 /// (still running on its own about-to-be-freed `KernelStack`/active `CR3`, mid-switch) -- left
 /// queued for a later call, once some other process's own turn confirms `current_pid()` has
 /// genuinely moved on. See `PENDING_THREAD_REAPS`'s own doc comment.
-fn reap_pending_threads() {
+pub(crate) fn reap_pending_threads() {
     let mut pending = PENDING_THREAD_REAPS.lock();
     if pending.is_empty() {
         return;
@@ -413,6 +413,7 @@ pub fn start(first_pid: Pid) -> ! {
     // too: here pid 1 has its number already.
     crate::kern::subr_taskqueue::start_system();
     crate::drivers::disk::start_cd_poll();
+    crate::process::doom::start_watch();
     serial_println!("[boot] scheduler starting: switching to pid {}", first_pid);
     without_interrupts(|| {
         let next_rsp = activate_and_prepare(first_pid);

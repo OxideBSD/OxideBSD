@@ -930,6 +930,17 @@ pub struct Process {
     /// "no meaningful in-progress-handler state to carry over" reasoning `on_altstack` above
     /// already establishes.
     pub preempted_resume: Option<(u64, u64, u64)>,
+    /// Inside a system call (set at dispatch, cleared after its signal delivery): the kernel
+    /// stack holds live frames that own things (heap vectors, vnode references, locks), so a
+    /// fatal signal can't just mark the process dead where it sleeps (CLEANUP.md §3).
+    pub in_syscall: bool,
+    /// A fatal signal or `exit_group` from another process caught this one inside a system call:
+    /// the exit status it must die with. The sleep sites treat it as an interrupting signal (the
+    /// call returns `EINTR` and unwinds), and the process ends itself at the call's exit
+    /// (`syscall::deliver_pending_signal`). `doomed_at` is the tick it was set, for the timer's
+    /// backstop: one that hasn't unwound after `DOOM_GRACE_TICKS` is ended where it sleeps.
+    pub doomed: Option<i32>,
+    pub doomed_at: u64,
     /// Recent CPU use, for the time-sharing priority (`sched_4bsd`): one unit per clock tick run,
     /// decaying once a second. Starts at 0, for spawn and fork alike.
     pub estcpu: u32,
@@ -1281,6 +1292,7 @@ pub use timers::*;
 // anyway) and a plain private `use`, which wouldn't re-export far enough for `module.rs` to see.
 pub(crate) use procfs::*;
 
+pub mod doom;
 pub mod identity;
 pub mod init;
 pub mod lifecycle;

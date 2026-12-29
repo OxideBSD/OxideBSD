@@ -357,6 +357,9 @@ pub(crate) fn do_msgsnd(q: u64, m: u64, len: u64, flag: u64) -> Result<u64, u64>
                 return Err(EAGAIN);
             }
             let mut table = process::table().lock();
+            if table.get(&caller).unwrap().doomed.is_some() {
+                return Err(crate::syscall::EINTR); // a fatal signal: unwind (`process::doom`)
+            }
             table.get_mut(&caller).unwrap().state =
                 ProcState::Blocked(BlockReason::WaitingForSysvMsgSend(msqid as u64));
         }
@@ -410,6 +413,9 @@ pub(crate) fn do_msgrcv(q_and_flag: u64, m: u64, len: u64, msgtyp: u64) -> Resul
                 return Err(ENOMSG);
             }
             let mut table = process::table().lock();
+            if table.get(&caller).unwrap().doomed.is_some() {
+                return Err(crate::syscall::EINTR); // a fatal signal: unwind (`process::doom`)
+            }
             table.get_mut(&caller).unwrap().state =
                 ProcState::Blocked(BlockReason::WaitingForSysvMsgRecv(msqid as u64));
         }

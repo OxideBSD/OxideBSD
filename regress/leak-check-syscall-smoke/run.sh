@@ -10,11 +10,9 @@ export PATH
 D=/usr/tests/leak
 
 # Leaks found and not yet fixed, each with the CLEANUP.md row or commit that tracks it. A name
-# here still runs and still prints; it just doesn't fail the check. Empty is the goal. First
-# found 2026-12-28; CLEANUP.md §3 has the rows.
-# A process killed while asleep in the kernel never unwinds, so whatever its system call owned (a
-# heap vector, a vnode reference, a lock) is lost: CLEANUP.md §3.
-KNOWN="thread-exit-group kill-blocked locks m-kill-read m-kill-poll m-flock-wait-kill"
+# here still runs and still prints; it just doesn't fail the check. Empty is the goal, and it is
+# (2026-12-29: a process killed in a system call now unwinds it, `process::doom`).
+KNOWN=""
 
 echo "leak: before: $($D/leak-smoke snap)"
 fail=0

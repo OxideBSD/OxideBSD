@@ -518,6 +518,8 @@ fn timer_interrupt_handler(frame: &mut TrapFrame) {
         // Disk waits re-check every tick, in case a completion interrupt was lost.
         crate::drivers::dma::wake_disk_waiters(&mut table);
         for (&pid, proc) in table.iter_mut() {
+            // A doomed process (`process::doom`) whose sleep site went back to sleep looks again.
+            crate::process::doom::rewake(pid, proc);
             if let crate::process::ProcState::Blocked(
                 crate::process::BlockReason::Sleeping(deadline)
                 | crate::process::BlockReason::Polling(deadline),
@@ -885,8 +887,8 @@ fn timer_interrupt_handler(frame: &mut TrapFrame) {
         let should_redirect = {
             let mut table = crate::process::table().lock();
             table.get_mut(&pid).is_some_and(|p| {
-                let deliverable =
-                    p.pending_signals & !p.blocked_signals != 0 && p.signal_stack.is_empty();
+                let deliverable = (p.pending_signals & !p.blocked_signals != 0 && p.signal_stack.is_empty())
+                    || p.doomed.is_some();
                 if deliverable && p.preempted_resume.is_none() {
                     p.preempted_resume = Some((frame.rip, frame.rsp, frame.rflags));
                     true

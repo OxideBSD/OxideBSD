@@ -609,6 +609,8 @@ fn handle_syscall(frame: &mut SyscallFrame) {
 
     CURRENT_FRAME.store(frame as *mut SyscallFrame, Ordering::Relaxed);
     let number = frame.rax;
+    let caller = crate::process::scheduler::current_pid();
+    crate::process::doom::set_in_syscall(caller, true);
     let started = stats::start();
     let result = dispatch(frame.rax, frame.rdi, frame.rsi, frame.rdx, frame.r10);
     stats::record(number, started);
@@ -644,6 +646,7 @@ fn handle_syscall(frame: &mut SyscallFrame) {
     // pending before it's even executed once) -- so checking here, once, covers every real case.
     // See `deliver_pending_signal`'s own doc comment.
     deliver_pending_signal(frame, false);
+    crate::process::doom::set_in_syscall(caller, false);
 }
 
 /// Pops one entry off this process's own `Process::signal_stack` (see
@@ -876,6 +879,11 @@ fn deliver_pending_signal(frame: &mut SyscallFrame, chained: bool) {
     // Set only by a `do_sigsuspend` (`sys/process/signals.rs`) that just woke up -- see that
     // function's own doc comment for why the mask restore has to happen here, not there, split
     // three ways below by how the woken signal actually resolves.
+    // A fatal signal or `exit_group` caught this process inside a call that has now unwound
+    // (`process::doom`): it ends here, nothing owned by the call left behind.
+    if let Some(code) = crate::process::doom::pending(pid) {
+        crate::process::doom::die(pid, code);
+    }
     let sigsuspend_restore = crate::process::take_sigsuspend_restore_mask(pid);
     let Some(delivery) = crate::process::take_deliverable_signal(pid, chained) else {
         // Every pending-but-unblocked bit that woke sigsuspend turned out to be SIG_IGN/default-
@@ -932,6 +940,10 @@ fn deliver_pending_signal(frame: &mut SyscallFrame, chained: bool) {
         }
         crate::process::SignalDelivery::Stop(signum) => {
             crate::process::do_stop_self(pid, signum);
+            // Killed while stopped (`doom::wake` runs a stopped process to here).
+            if let Some(code) = crate::process::doom::pending(pid) {
+                crate::process::doom::die(pid, code);
+            }
             // The process doesn't die and no handler is going to run -- restore now, same
             // reasoning as the no-more-deliverable-signal branch above.
             if let Some(orig) = sigsuspend_restore {

@@ -62,7 +62,7 @@ pub fn out_of_memory(from_user: bool) -> Outcome {
             let pages = space.private_pages(phys);
             let score = pages * (1000 + adj as i64) as u64 / 1000;
             if best.is_none_or(|(_, most, _, _)| score > most) {
-                let dying = proc.pending_signals & (1 << (SIGKILL - 1)) != 0;
+                let dying = proc.pending_signals & (1 << (SIGKILL - 1)) != 0 || proc.doomed.is_some();
                 best = Some((pid, score, pages, dying));
             }
         }
@@ -111,9 +111,14 @@ pub fn out_of_memory(from_user: bool) -> Outcome {
     // Even one already sent SIGKILL: it may be blocked somewhere a signal doesn't wake.
     super::terminate_thread_group(pid, SIGKILL as i32);
     // Its memory is free now -- unless the termination waits for the filesystem lock
-    // (`fs::fslock`), when this lets the holder finish first.
-    if crate::fs::fslock::busy() {
+    // (`fs::fslock`), when this lets the holder finish first, or the victim was inside a system
+    // call and is doomed (`process::doom`): it frees its memory once it has run and unwound.
+    let alive = super::table().lock().get(&pid).is_some_and(|p| !matches!(p.state, ProcState::Zombie(_)));
+    if alive || crate::fs::fslock::busy() {
         super::scheduler::schedule();
+        // The victim's address space is torn down by the scheduler's deferred reap, which the next
+        // switch would run: do it now, so the retry finds the frames free.
+        x86_64::instructions::interrupts::without_interrupts(super::scheduler::reap_pending_threads);
     }
     Outcome::Retry
 }

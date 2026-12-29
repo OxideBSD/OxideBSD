@@ -1566,6 +1566,133 @@ static int m_exec_badinterp(int i)
 	return unlink(p);
 }
 
+/*
+ * A fuzzed ELF: a real executable with a few header fields (or bytes anywhere) changed, then
+ * exec'd. The kernel must refuse or run it, never panic, hang or lose memory. Deterministic: the
+ * generator is seeded from the run number, so a failure repeats. Each exec happens in a child that
+ * is killed by SIGALRM after a second if the mutated program spins.
+ */
+static unsigned long long fz_state;
+
+static unsigned long long fz_next(void)
+{
+	fz_state ^= fz_state << 13;
+	fz_state ^= fz_state >> 7;
+	fz_state ^= fz_state << 17;
+	return fz_state;
+}
+
+static unsigned long fz_free(void)
+{
+	return get_quiet("vm.stats.vm.v_free_count");
+}
+
+static int m_exec_mutated(int i)
+{
+	static const char *const seeds[] = { "/bin/true", "/usr/bin/id", "/bin/echo" };
+	static const unsigned long long odd[] = { 0, 1, 0x1000, 0xfff, 0x7fffffffffffffffULL, 0x8000000000000000ULL,
+		0xffffffffffffffffULL, 0xffffffff, 0x100000000ULL, 0x00007ffffffff000ULL, 0x0000800000000000ULL };
+	static unsigned char orig[1 << 20], img[1 << 20];
+	char p[160];
+	for (int k = 0; k < 8; k++) {
+		fz_state = 0x9e3779b97f4a7c15ULL ^ ((unsigned long long)(i * 8 + k + 1) * 0x2545f4914f6cdd1dULL);
+		int which = (int)(fz_next() % 3);
+		int in = open(seeds[which], O_RDONLY);
+		if (in < 0)
+			continue;
+		ssize_t n = read(in, orig, sizeof orig);
+		close(in);
+		if (n < 64)
+			continue;
+		/* One persistent copy per seed, patched in place and put back, so the buffer cache holds the
+		 * same blocks every time: rewriting 300 KB per exec would only measure that cache filling. */
+		snprintf(p, sizeof p, "%s/fz.%d", dir, which);
+		struct stat st;
+		int fd = open(p, O_RDWR);
+		char same = 0;
+		if (fd >= 0 && fstat(fd, &st) == 0 && st.st_size == n) {
+			static unsigned char cur[1 << 20];
+			same = pread(fd, cur, n, 0) == n && memcmp(cur, orig, n) == 0;
+		}
+		if (!same) {
+			if (fd >= 0)
+				close(fd);
+			fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0755);
+			if (fd < 0 || write(fd, orig, n) != n)
+				return 1;
+		}
+		memcpy(img, orig, n);
+		int edits = 1 + (int)(fz_next() % 4);
+		char desc[160];
+		int dl = 0;
+		desc[0] = 0;
+		for (int e = 0; e < edits; e++) {
+			size_t at;
+			if (fz_next() % 10 < 7)
+				at = fz_next() % (n < 700 ? (size_t)n : 700); /* headers */
+			else
+				at = fz_next() % (size_t)n;
+			switch (fz_next() % 4) {
+			case 0:
+				img[at] ^= 1 << (fz_next() % 8);
+				break;
+			case 1:
+				img[at] = (unsigned char)fz_next();
+				break;
+			default: {
+				unsigned long long v = odd[fz_next() % (sizeof odd / sizeof odd[0])];
+				size_t w = (fz_next() & 1) ? 8 : 4;
+				at &= ~(w - 1);
+				if (at + w <= (size_t)n)
+					memcpy(img + at, &v, w); /* little-endian */
+				dl += snprintf(desc + dl, sizeof desc - dl, " @%zx=%llx/%zu", at, v, w);
+			}
+			}
+		}
+		size_t len = (size_t)n;
+		if (fz_next() % 5 == 0)
+			len = 1 + fz_next() % (size_t)n;
+		/* Patch what differs. */
+		for (size_t a = 0; a < len; a++)
+			if (img[a] != orig[a])
+				pwrite(fd, &img[a], 1, a);
+		if (len != (size_t)n)
+			ftruncate(fd, len);
+		close(fd);
+		/* Twice: the first run fills the caches this image needs, so frames the second one loses are
+		 * a leak, and the trace names the mutation. */
+		for (int pass = 0; pass < 2; pass++) {
+			unsigned long before = fz_free();
+			pid_t c = fork();
+			if (c == 0) {
+				char *argv[] = { "x", NULL }, *envp[] = { NULL };
+				alarm(1);
+				execve(p, argv, envp);
+				_exit(0);
+			}
+			if (c > 0)
+				waitpid(c, NULL, 0);
+			unsigned long after = fz_free();
+			if (pass == 1 && after + 8 < before)
+				printf("leak-smoke: fz: run %d.%d (%s) lost %lu frames; len %zu edits:%s\n", i, k, seeds[which],
+				       before - after, len, desc);
+		}
+		/* Put it back. */
+		fd = open(p, O_RDWR);
+		if (fd < 0)
+			return 1;
+		if (len != (size_t)n) {
+			ftruncate(fd, n);
+			pwrite(fd, orig + len, n - len, len);
+		}
+		for (size_t a = 0; a < len; a++)
+			if (img[a] != orig[a])
+				pwrite(fd, &orig[a], 1, a);
+		close(fd);
+	}
+	return 0;
+}
+
 static int m_exec_e2big(int i)
 {
 	size_t big = 3u << 20;
@@ -1839,6 +1966,7 @@ static const struct work works[] = {
 	{ "m-exec-text", m_exec_text, 30 },
 	{ "m-exec-badelf", m_exec_badelf, 30 },
 	{ "m-exec-badinterp", m_exec_badinterp, 30 },
+	{ "m-exec-mutated", m_exec_mutated, 40 },
 	{ "m-exec-e2big", m_exec_e2big, 30 },
 	{ "m-exit-alarm", m_exit_alarm, 30 },
 	{ "m-thread-blocked-sleep", m_thread_blocked_sleep, 20 },
@@ -1918,6 +2046,10 @@ static int check(const struct work *w)
 
 	long heap2 = d(c.heap, b.heap), heap3 = d(f.heap, c.heap), heap1 = d(b.heap, a.heap);
 	long frames = -d(f.frames_free, c.frames_free);
+	/* The buffer cache is bounded by design and holds frames: what it grew by isn't a leak. */
+	long buf_pages = d(f.bufspace, c.bufspace) / 4096;
+	if (buf_pages > 0)
+		frames = frames > buf_pages ? frames - buf_pages : 0;
 	long vnodes = d(f.vnodes, c.vnodes), files = d(f.files, c.files);
 	long procs = d(f.procs, c.procs), threads = d(f.threads, c.threads);
 	int leak = (heap1 > 0 && heap2 > 0 && heap3 > 0) || frames > 0 || vnodes > 0 || files > 0 || procs > 0 || threads > 0;

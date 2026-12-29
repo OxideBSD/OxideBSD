@@ -217,6 +217,15 @@ impl<'a> Elf<'a> {
             .any(|h| h.p_type == PT_GNU_STACK && h.p_flags & PF_EXEC != 0)
     }
 
+    /// Whether the loaded image, at `bias`, has a page both writable and executable: one segment
+    /// with both flags, or a writable and an executable one sharing a page (`load` maps their
+    /// union). `execve` refuses such an image unless it is `wxneeded` on a `wxallowed` mount
+    /// (THREAT_MODEL.md §3.3). Only after `load` has checked the segments.
+    pub fn wx_conflict(&self, bias: u64) -> bool {
+        use crate::process::vm_map::{PROT_EXEC, PROT_WRITE};
+        self.load_ranges(bias).iter().any(|&(_, _, prot)| prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0)
+    }
+
     /// Whether the program is marked `wxneeded` (`PT_OXIDEBSD_WXNEEDED`).
     pub fn wxneeded(&self) -> bool {
         self.program_headers().any(|h| h.p_type == PT_OXIDEBSD_WXNEEDED)
@@ -518,9 +527,17 @@ pub fn load(
                 None => {
                     let frame = crate::memory::with_frame_allocator(|fa| fa.allocate_frame())
                         .ok_or(ElfError::OutOfMemory)?;
-                    crate::memory::with_frame_allocator(|fa| unsafe { mapper.map_to(page, frame, flags, fa) })
-                        .map_err(|_: MapToError<Size4KiB>| ElfError::MappingFailed)?
-                        .flush();
+                    // A page already mapped (a hostile image's segments overlap) fails the map: the
+                    // frame goes back, or every such exec would lose one.
+                    match crate::memory::with_frame_allocator(|fa| unsafe { mapper.map_to(page, frame, flags, fa) }) {
+                        Ok(flush) => flush.flush(),
+                        Err(_) => {
+                            crate::memory::with_frame_allocator(|fa| unsafe {
+                                x86_64::structures::paging::FrameDeallocator::deallocate_frame(fa, frame)
+                            });
+                            return Err(ElfError::MappingFailed);
+                        }
+                    }
 
                     // Zero the whole frame (covers BSS and any partial-page padding) before any
                     // segment's bytes get copied in below.
