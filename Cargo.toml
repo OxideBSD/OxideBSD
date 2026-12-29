@@ -72,6 +72,7 @@ members = [
   "regress/kern-syscall-smoke",
   "regress/leak-check-syscall-smoke",
   "regress/msdosfs-syscall-smoke",
+  "regress/fsfuzz-syscall-smoke",
   "regress/cd9660-syscall-smoke",
   "regress/openssl-syscall-smoke",
   "regress/loopback-syscall-smoke",
@@ -526,6 +527,10 @@ harness = false
 
 [[test]]
 name = "msdosfs_syscall_smoke"
+harness = false
+
+[[test]]
+name = "fs_image_fuzz_syscall_smoke"
 harness = false
 
 [[test]]

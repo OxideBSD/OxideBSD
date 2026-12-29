@@ -87,6 +87,10 @@ case "$TEST_NAME" in
         # FAT12, FAT16 and FAT32 volumes beside the root (scripts/mkmsdostestimg.sh, below).
         MSDOSFS_TEST=1
         ;;
+    fs_image_fuzz_syscall_smoke)
+        # Hostile FAT volumes beside the root (scripts/mkfsfuzzimg.sh, below).
+        FSFUZZ_TEST=1
+        ;;
     cd9660_syscall_smoke)
         # ISO 9660 discs in IDE CD drives (scripts/mkcd9660testimg.sh, below): all four positions
         # are CD drives, so the system's disk is virtio-blk; and virtio-scsi disks and a CD.
@@ -425,6 +429,11 @@ fi
 if [ "${MSDOSFS_TEST:-0}" = 1 ]; then
     QEMU_DISK_SOURCE="target/images/msdosfs-test.img"
     scripts/mkmsdostestimg.sh "$QEMU_DISK_SOURCE"
+fi
+
+if [ "${FSFUZZ_TEST:-0}" = 1 ]; then
+    QEMU_DISK_SOURCE="target/images/fsfuzz-test.img"
+    scripts/mkfsfuzzimg.sh "$QEMU_DISK_SOURCE"
 fi
 
 if [ "${CD9660_TEST:-0}" = 1 ]; then

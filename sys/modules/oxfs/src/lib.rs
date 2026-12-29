@@ -1262,6 +1262,7 @@ impl Fs {
             log("[oxfs] mount: the file system is larger than its device\n");
             return false;
         }
+        let failed_before = buf::failed_reads();
         self.set_layout(data_blocks, bitmap);
         self.free_counts.clear();
         if self.free_counts.try_reserve_exact(bitmap as usize).is_err() {
@@ -1289,6 +1290,12 @@ impl Fs {
         self.inodes = InodeTable { file: sb.inode_file, count, free: 0, hint: 0 };
         let free = (0..count).filter(|&n| self.read_inode(n).kind == InodeKind::Free).count() as u32;
         self.inodes.free = free;
+        // A bitmap, inode file or inode that points past the device can't be read: such a file
+        // system is damaged past mounting (fsck_oxfs says so), not one to run writes on.
+        if buf::failed_reads() != failed_before {
+            log("[oxfs] mount: the metadata points past the device (damaged): not mounted\n");
+            return false;
+        }
 
         let mut msg_buf = [0u8; 192];
         let mut msg = ByteBuf {

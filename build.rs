@@ -435,6 +435,7 @@ fn main() {
     build_userland_crate("kern-syscall-smoke", "KERN_SYSCALL_SMOKE_ELF_PATH");
     build_userland_crate("leak-check-syscall-smoke", "LEAK_CHECK_SYSCALL_SMOKE_ELF_PATH");
     build_userland_crate("msdosfs-syscall-smoke", "MSDOSFS_SYSCALL_SMOKE_ELF_PATH");
+    build_userland_crate("fsfuzz-syscall-smoke", "FSFUZZ_SYSCALL_SMOKE_ELF_PATH");
     build_userland_crate("cd9660-syscall-smoke", "CD9660_SYSCALL_SMOKE_ELF_PATH");
     build_userland_crate("openssl-syscall-smoke", "OPENSSL_SYSCALL_SMOKE_ELF_PATH");
     build_userland_crate("loopback-syscall-smoke", "LOOPBACK_SYSCALL_SMOKE_ELF_PATH");
@@ -1174,6 +1175,7 @@ fn main() {
         "regress/kern-syscall-smoke/run.sh",
         "regress/leak-check-syscall-smoke/run.sh",
         "regress/msdosfs-syscall-smoke/run.sh",
+        "regress/fsfuzz-syscall-smoke/run.sh",
         "regress/cd9660-syscall-smoke/run.sh",
         "regress/openssl-syscall-smoke/run.sh",
         "regress/loopback-syscall-smoke/run.sh",

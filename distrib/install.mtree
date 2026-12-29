@@ -54,6 +54,8 @@
 ./usr/tests/leak/leak-smoke type=file src=artifact:OXFS_LEAK_SMOKE_ELF_PATH
 ./usr/tests/msdosfs type=dir
 ./usr/tests/msdosfs/run.sh type=file src=regress/msdosfs-syscall-smoke/run.sh
+./usr/tests/fsfuzz type=dir
+./usr/tests/fsfuzz/run.sh type=file src=regress/fsfuzz-syscall-smoke/run.sh
 ./usr/tests/cd9660 type=dir
 ./usr/tests/cd9660/run.sh type=file src=regress/cd9660-syscall-smoke/run.sh
 ./usr/tests/openssl type=dir

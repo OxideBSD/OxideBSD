@@ -144,12 +144,25 @@ fn block_bytes(b: u64) -> &'static mut [u8; BLOCK_SIZE] {
     unsafe { &mut *(oxidebsd_bdata(b) as *mut [u8; BLOCK_SIZE]) }
 }
 
+/// Block reads that failed (a block number past the device, or an I/O error). Logged only the first
+/// few times: a damaged file system can fail thousands, and the console is slow. `mount` compares
+/// it before and after reading the metadata (`failed_reads`).
+static READ_FAILED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+const READ_FAILED_LOGGED: u32 = 8;
+
+/// How many block reads have failed so far.
+pub fn failed_reads() -> u32 {
+    READ_FAILED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Runs `f` on device block `block`'s contents. `f` must not use the cache.
 pub fn with<R>(dev: u64, block: u32, f: impl FnOnce(&[u8; BLOCK_SIZE]) -> R) -> R {
     // SAFETY: FFI call to a kernel-exported function.
     let b = unsafe { oxidebsd_bread(dev, block as u64 * SECTORS, BLOCK_SIZE as u64, READ_AHEAD) };
     if b < 0 {
-        log("[oxfs] cache: read failed\n");
+        if READ_FAILED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < READ_FAILED_LOGGED {
+            log("[oxfs] cache: read failed\n");
+        }
         return f(&[0; BLOCK_SIZE]);
     }
     let r = f(block_bytes(b as u64));
