@@ -619,6 +619,21 @@ fn save(out: &str, name: &str, kind: &str, n: u64, input: &[u8]) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // `hostfuzz replay TARGET FILE`: runs one saved input (a finding), letting a panic show.
+    if args.get(1).map(String::as_str) == Some("replay") {
+        let (Some(name), Some(file)) = (args.get(2), args.get(3)) else {
+            eprintln!("usage: hostfuzz replay TARGET FILE");
+            std::process::exit(2);
+        };
+        let input = std::fs::read(file).expect("can't read the input");
+        let Some((_, _, run)) = targets().into_iter().find(|(n, _, _)| n == name) else {
+            eprintln!("no target {name}");
+            std::process::exit(2);
+        };
+        run(&input);
+        println!("{name}: {file}: no panic");
+        return;
+    }
     let which = args.get(1).map(String::as_str).unwrap_or("all").to_string();
     let iters: u64 = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(200_000);
     let seed: u64 = args.get(3).and_then(|a| a.parse().ok()).unwrap_or(0x9e37_79b9_7f4a_7c15);

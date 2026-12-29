@@ -56,7 +56,8 @@ pub fn scaled(s: &str) -> usize {
             Some('+') | Some('-') => v * 24.0,
             _ => return s.chars().count(),
         };
-        return (units / 24.0 + 0.4995).floor() as usize;
+        // Clamped: a width past any screen only makes sums of them overflow.
+        return ((units / 24.0 + 0.4995).floor() as usize).min(1000);
     }
     s.chars().filter(|c| !('\u{E000}'..='\u{E01F}').contains(c)).count()
 }
