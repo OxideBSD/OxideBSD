@@ -1793,7 +1793,7 @@ static const struct work works[] = {
 	{ "tcp", w_tcp, 40 },
 	{ "udp", w_udp, 20 },
 	{ "files", w_files, 15 },
-	{ "dirs", w_dirs, 10 },
+	{ "dirs", w_dirs, 30 },
 	{ "sysv", w_sysv, 20 },
 	{ "posix-ipc", w_posix_ipc, 20 },
 	{ "pty", w_pty, 15 },
@@ -1803,7 +1803,7 @@ static const struct work works[] = {
 	{ "timers", w_timers, 15 },
 	{ "fd-hog", w_fd_hog, 15 },
 	{ "blocking", w_blocking, 10 },
-	{ "proc", w_proc, 15 },
+	{ "proc", w_proc, 60 },
 	{ "stack", w_stack, 15 },
 	{ "brk", w_brk, 15 },
 	{ "wait-stop", w_wait_stop, 15 },
@@ -1874,10 +1874,10 @@ static long d(unsigned long after, unsigned long before)
 	return (long)after - (long)before;
 }
 
-/* Three windows of runs. What a bounded cache grows by it grows in the first (a short warm-up
- * precedes it); a leak grows as much in the second and third. Heap use moves by whole tree nodes, so
- * it counts only if it grew in both of the last two windows; the exact counts (frames, vnodes,
- * files, processes, threads) count if the last window grew them. */
+/* Three windows of runs. A bounded cache stops growing once it is full; a leak grows in every
+ * window. Heap use moves by whole tree nodes, so it counts only if it grew in all three; the exact
+ * counts (frames, vnodes, files, processes, threads) count if the last window grew them. A workload
+ * that churns many names (`proc`, `dirs`) needs windows long enough to fill the caches it fills. */
 static int run_window(const struct work *w, int first, int n, const char *which)
 {
 	for (int k = 0; k < n; k++)
@@ -1920,7 +1920,7 @@ static int check(const struct work *w)
 	long frames = -d(f.frames_free, c.frames_free);
 	long vnodes = d(f.vnodes, c.vnodes), files = d(f.files, c.files);
 	long procs = d(f.procs, c.procs), threads = d(f.threads, c.threads);
-	int leak = (heap2 > 0 && heap3 > 0) || frames > 0 || vnodes > 0 || files > 0 || procs > 0 || threads > 0;
+	int leak = (heap1 > 0 && heap2 > 0 && heap3 > 0) || frames > 0 || vnodes > 0 || files > 0 || procs > 0 || threads > 0;
 	printf("leak-smoke: %s: %s (3x%d runs): heap %+ld %+ld %+ld B per window, frames %+ld, vnodes %+ld, "
 	       "files %+ld, procs %+ld, threads %+ld; cache %+ld pages, bufs %+ld B\n",
 	       leak ? "LEAK" : "ok", w->name, n, heap1, heap2, heap3, frames, vnodes, files, procs, threads,
