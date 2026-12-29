@@ -506,10 +506,10 @@ fn parse_layout_row(s: &str, lineno: usize, col: usize, diag: &mut Diagnostics) 
             c if c.is_ascii_digit() => {
                 let mut n = c.to_digit(10).unwrap() as usize;
                 while i < b.len() && b[i].is_ascii_digit() {
-                    n = n * 10 + b[i].to_digit(10).unwrap() as usize;
+                    n = n.saturating_mul(10).saturating_add(b[i].to_digit(10).unwrap() as usize);
                     i += 1;
                 }
-                l.specs.last_mut().unwrap().spacing = Some(n);
+                l.specs.last_mut().unwrap().spacing = Some(n.min(255)); // a column gap past a screen is a typo, and sums of them overflow
             }
             _ => diag.report(Level::Error, lineno, col + i - 1, "invalid character in tbl layout", &c.to_string()),
         }

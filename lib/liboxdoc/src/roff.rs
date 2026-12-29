@@ -1105,7 +1105,7 @@ impl<'a> Roff<'a> {
                     // Quoted-argument escapes.
                     let delim = chars.get(i).copied().unwrap_or('\'');
                     i += 1;
-                    let start = i;
+                    let start = i.min(chars.len()); // the argument may be missing at the end of the input
                     while i < chars.len() && chars[i] != delim {
                         i += 1;
                     }
@@ -1170,7 +1170,7 @@ impl<'a> Roff<'a> {
                 'N' => {
                     let delim = chars.get(i).copied().unwrap_or('\'');
                     i += 1;
-                    let start = i;
+                    let start = i.min(chars.len()); // the argument may be missing at the end of the input
                     while i < chars.len() && chars[i] != delim {
                         i += 1;
                     }
@@ -1183,7 +1183,7 @@ impl<'a> Roff<'a> {
                 'C' => {
                     let delim = chars.get(i).copied().unwrap_or('\'');
                     i += 1;
-                    let start = i;
+                    let start = i.min(chars.len()); // the argument may be missing at the end of the input
                     while i < chars.len() && chars[i] != delim {
                         i += 1;
                     }

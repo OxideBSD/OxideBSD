@@ -31,6 +31,9 @@ pub struct Record {
     pub caps: Vec<(String, Value)>,
 }
 
+/// The most `tc=` inclusions one lookup follows.
+const MAX_RECORDS: usize = 256;
+
 #[derive(Clone, Debug, Default)]
 pub struct Db {
     records: Vec<Record>,
@@ -167,21 +170,30 @@ impl Db {
         Ok(Db::parse(&std::fs::read_to_string(path)?))
     }
 
-    /// The record named `name`, with its `tc=` inclusions expanded.
+    /// The record named `name`, with its `tc=` inclusions expanded (at most `MAX_RECORDS` of them).
     pub fn get(&self, name: &str) -> Option<Entry> {
         let mut caps: Vec<(String, Value)> = Vec::new();
-        self.expand(*self.by_name.get(name)?, &mut caps, 0);
+        let first = *self.by_name.get(name)?;
+        self.expand(first, &mut caps, &mut vec![first], &mut { MAX_RECORDS });
         Some(Entry { name: name.to_string(), caps })
     }
 
-    fn expand(&self, index: usize, out: &mut Vec<(String, Value)>, depth: usize) {
+    /// `path` is the records being expanded, outermost first: a record that includes one of its
+    /// own ancestors is skipped, as is anything past `MAX_RECORDS` records in all (a file of records
+    /// that each include the next one twice would otherwise take 2^depth steps).
+    fn expand(&self, index: usize, out: &mut Vec<(String, Value)>, path: &mut Vec<usize>, budget: &mut usize) {
         for (name, value) in &self.records[index].caps {
             if name == "tc" {
-                if depth < 32
+                if path.len() < 32
+                    && *budget > 0
                     && let Value::Str(other) = value
                     && let Some(&i) = self.by_name.get(other)
+                    && !path.contains(&i)
                 {
-                    self.expand(i, out, depth + 1);
+                    *budget -= 1;
+                    path.push(i);
+                    self.expand(i, out, path, budget);
+                    path.pop();
                 }
                 continue;
             }
@@ -286,5 +298,20 @@ P|Pc|Pc console:\\\n\
     fn self_inclusion_terminates() {
         let db = Db::parse("a:x:tc=a:\n");
         assert!(db.get("a").unwrap().flag("x"));
+    }
+
+    #[test]
+    fn repeated_inclusion_is_bounded() {
+        // Found by hostfuzz: a record including itself twice took 2^32 steps.
+        let db = Db::parse("a:x:tc=a:tc=a:\n");
+        assert!(db.get("a").unwrap().flag("x"));
+        // A chain whose every record includes the next twice.
+        let mut text = String::new();
+        for i in 0..40 {
+            text += &format!("r{i}:f{i}:tc=r{}:tc=r{}:\n", i + 1, i + 1);
+        }
+        text += "r40:end:\n";
+        let db = Db::parse(&text);
+        assert!(db.get("r0").unwrap().flag("f0"));
     }
 }

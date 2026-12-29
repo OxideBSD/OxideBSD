@@ -360,7 +360,7 @@ fn le64(b: &[u8], at: usize) -> u64 {
 /// table (no `55 AA` signature).
 pub fn parse(head: &[u8], tail: &[u8], sector_size: u32, disk_sectors: u64) -> Option<Table> {
     let ss = sector_size as usize;
-    if !sector_size.is_power_of_two() || sector_size < 512 || head.len() < 2 * ss || head[510..512] != [0x55, 0xAA] {
+    if !sector_size.is_power_of_two() || sector_size < 512 || disk_sectors == 0 || head.len() < 2 * ss || head[510..512] != [0x55, 0xAA] {
         return None;
     }
     let boot = head[..446].to_vec();
@@ -436,7 +436,7 @@ fn parse_gpt(buf: &[u8], header_lba: u64, buf_first: u64, sector_size: u32, disk
             index: i as u32 + 1,
             code: TypeCode::Gpt(code),
             first,
-            sectors: last - first + 1,
+            sectors: (last - first).saturating_add(1),
             label,
             guid: e[16..32].try_into().unwrap(),
             attributes: le64(e, 48),
@@ -481,7 +481,7 @@ fn parse_mbr(head: &[u8], sector_size: u32, disk_sectors: u64, boot: Vec<u8>) ->
         disk_sectors,
         disk_guid: [0; 16],
         first_usable: 1,
-        last_usable: disk_sectors.min(1 << 32) - 1,
+        last_usable: disk_sectors.min(1 << 32).saturating_sub(1),
         entries,
         slots: 4,
         boot,

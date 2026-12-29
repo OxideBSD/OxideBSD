@@ -319,7 +319,11 @@ impl Bpb {
 
     /// The first data sector: cluster 2's.
     pub fn data_start(&self) -> u32 {
-        self.reserved_sectors as u32 + self.fats as u32 * self.fat_sectors + self.root_dir_sectors()
+        // Saturating: a volume's own boot sector chooses these, and a wrapped sum would put the
+        // data area at a small sector inside the FATs (`clusters` then fails for a saturated one).
+        (self.reserved_sectors as u32)
+            .saturating_add((self.fats as u32).saturating_mul(self.fat_sectors))
+            .saturating_add(self.root_dir_sectors())
     }
 
     /// Data clusters, numbered from `FIRST_CLUSTER`.
