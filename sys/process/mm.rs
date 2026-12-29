@@ -623,10 +623,9 @@ const RLIMIT_MEMLOCK: u64 = 8;
 /// process-exit+fresh-`open`+fresh-`mmap` cycle — `mmap/11-4.c`/`11-5.c` write such a byte and
 /// require a *later, independent* mapping to never see it (real POSIX: that partial-page content
 /// was never part of the object to begin with, only ever visible through the specific mapping that
-/// wrote it). Eviction doesn't free the frames themselves (this kernel has no frame-deallocation
-/// path anywhere) — a later mmap of the same file just allocates a fresh set and re-populates from
-/// the real (correctly `writeback_region`-clamped) file content, exactly as if it were the first
-/// mmap of that file ever.
+/// wrote it). Eviction frees the frames (`release_mmap_file_ref`) — a later mmap of the same file
+/// just allocates a fresh set and re-populates from the real (correctly `writeback_region`-
+/// clamped) file content, exactly as if it were the first mmap of that file ever.
 /// Per file, only the pages some mapping has shown (page number to frame): nothing here is sized by
 /// the file or by an offset into it, which a sparse file makes as large as its owner likes.
 static MMAP_FILE_CACHE: Mutex<BTreeMap<u64, BTreeMap<u64, PhysFrame<Size4KiB>>>> =
@@ -684,7 +683,12 @@ fn release_mmap_file_ref(content_id: u64) {
     if *count == 0 {
         refs.remove(&content_id);
         drop(refs);
-        MMAP_FILE_CACHE.lock().remove(&content_id);
+        // No mapping of the file is left (every page table entry went first), and the cache owned
+        // these frames alone: they go back, or a shared file mapping would cost its pages for good.
+        let evicted = MMAP_FILE_CACHE.lock().remove(&content_id);
+        if let Some(pages) = evicted {
+            free_unmapped_frames(pages.into_values());
+        }
         // Torn down with locks held (exit, munmap under the process table): deferred.
         crate::kern::vfs_subr::vrele_deferred(content_id as *mut vfs_if::Vnode);
     }

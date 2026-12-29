@@ -129,7 +129,7 @@ pub(crate) fn vn_open(path: &[u8], startdir: *mut Vnode, oflags: u64, cmode: u32
                 crate::kern::vfs_cache::note_opened(ni.dvp, &ni.last, vp);
             }
             let dvp = ni.dvp;
-            core::mem::forget(ni);
+            drop(ni); // its name goes; `vp` is null here, and `dvp` is released below
             vrele(dvp);
             created = true;
             r?

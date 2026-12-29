@@ -69,9 +69,15 @@ static char *path_of(const char *what)
 
 /* ---- the counters ------------------------------------------------------------------------- */
 
+/* The modules that hold kernel heap (`kern.module.<name>.alloc`): where a heap leak is, if it is in one. */
+static const char *const modules[] = { "native_abi", "vfs", "oxfs", "posix_compat", "signal", "socket",
+	"procfs", "tmpfs", "devfs", "nullfs", "sysctl", "clock", "vfork", "procctl", "msdosfs", "cd9660" };
+#define NMOD (sizeof modules / sizeof modules[0])
+
 struct snap {
 	unsigned long heap, frames_free, frames_wired, vnodes, files, procs, threads;
 	unsigned long cache_pages, bufspace;
+	unsigned long mod_bytes[NMOD], mod_allocs[NMOD];
 };
 
 static unsigned long get(const char *name)
@@ -85,17 +91,45 @@ static unsigned long get(const char *name)
 	return len == sizeof v.u ? v.u : v.l;
 }
 
+/* 0 for a module that isn't loaded. */
+static unsigned long get_quiet(const char *name)
+{
+	union { unsigned u; unsigned long l; } v = { 0 };
+	size_t len = sizeof v;
+	if (sysctlbyname(name, &v, &len, 0, 0) < 0)
+		return 0;
+	return len == sizeof v.u ? v.u : v.l;
+}
+
 static void snap(struct snap *s)
 {
+	for (size_t m = 0; m < NMOD; m++) {
+		char n[64];
+		snprintf(n, sizeof n, "kern.module.%s.alloc", modules[m]);
+		s->mod_bytes[m] = get_quiet(n);
+		snprintf(n, sizeof n, "kern.module.%s.allocs", modules[m]);
+		s->mod_allocs[m] = get_quiet(n);
+	}
 	s->heap = get("vm.kheap.used");
 	s->frames_free = get("vm.stats.vm.v_free_count");
 	s->frames_wired = get("vm.stats.vm.v_wire_count");
-	s->vnodes = get("vfs.numvnodes");
+	/* Free vnodes are a cache, kept until `kern.maxvnodes`: only those in use count. */
+	s->vnodes = get("vfs.numvnodes") - get("vfs.freevnodes");
 	s->files = get("kern.openfiles");
 	s->procs = get("kern.nprocs");
 	s->threads = get("kern.nthreads");
 	s->cache_pages = get("vm.pagecache.pages");
 	s->bufspace = get("vfs.bufspace");
+}
+
+static void show_tcp(const char *when)
+{
+	char buf[512];
+	size_t len = sizeof buf - 1;
+	if (sysctlbyname("net.inet.tcp.sockets", buf, &len, 0, 0) == 0) {
+		buf[len] = 0;
+		printf("leak-smoke:   tcp %s: %s\n", when, buf);
+	}
 }
 
 /* Waits for work the kernel finishes later (deferred releases, reaping, the tick's own tasks). */
@@ -838,115 +872,136 @@ static int w_pty(int i)
 }
 
 /* A child that dies by a signal, with and without a core file. */
-static int w_crash(int i)
+static int crash_kind(int k)
 {
-	for (int k = 0; k < 4; k++) {
-		pid_t p = fork();
-		if (p == 0) {
-			struct rlimit rl = { 0, 0 };
-			if (k & 1) {
-				rl.rlim_cur = rl.rlim_max = 1u << 24;
-				chdir(dir);
-			}
-			setrlimit(RLIMIT_CORE, &rl);
-			signal(SIGSEGV, SIG_DFL);
-			if (k & 2)
-				abort();
-			*(volatile int *)8 = 1;
-			_exit(0);
+	pid_t p = fork();
+	if (p == 0) {
+		struct rlimit rl = { 0, 0 };
+		if (k & 1) {
+			rl.rlim_cur = rl.rlim_max = 1u << 24;
+			chdir(dir);
 		}
-		int st;
-		waitpid(p, &st, 0);
-		if (!WIFSIGNALED(st))
-			return 1;
-		char core[200];
-		snprintf(core, sizeof core, "%s/core", dir);
-		unlink(core);
-		snprintf(core, sizeof core, "%s/leak-smoke.core", dir);
-		unlink(core);
-		snprintf(core, sizeof core, "%s/core.%d", dir, (int)p);
-		unlink(core);
-		snprintf(core, sizeof core, "%s/leak-smoke.%d.core", dir, (int)p);
+		setrlimit(RLIMIT_CORE, &rl);
+		signal(SIGSEGV, SIG_DFL);
+		if (k & 2)
+			abort();
+		*(volatile int *)8 = 1;
+		_exit(0);
+	}
+	int st;
+	waitpid(p, &st, 0);
+	if (!WIFSIGNALED(st))
+		return 1;
+	char core[200];
+	const char *fmt[] = { "%s/core", "%s/leak-smoke.core", NULL };
+	for (int f = 0; fmt[f]; f++) {
+		snprintf(core, sizeof core, fmt[f], dir);
 		unlink(core);
 	}
+	snprintf(core, sizeof core, "%s/core.%d", dir, (int)p);
+	unlink(core);
+	snprintf(core, sizeof core, "%s/leak-smoke.%d.core", dir, (int)p);
+	unlink(core);
 	return 0;
 }
 
-/* SIGKILL in every state a process can be blocked in the kernel. */
-static int w_kill_blocked(int i)
+static int w_crash(int i)
 {
-	for (int kind = 0; kind < 8; kind++) {
-		int pp[2], go[2];
-		if (pipe(pp) || pipe(go))
+	for (int k = 0; k < 4; k++)
+		if (crash_kind(k))
 			return 1;
-		pid_t p = fork();
-		if (p < 0)
-			return 1;
-		if (p == 0) {
-			setpgid(0, 0); /* so the grandchild of kind 6 goes with it */
-			close(go[0]);
-			char c = 1;
-			write(go[1], &c, 1); /* about to block */
-			switch (kind) {
-			case 0: read(pp[0], &c, 1); break;
-			case 1: pause(); break;
-			case 2: {
-				sigset_t m;
-				sigemptyset(&m);
-				sigsuspend(&m);
-				break;
-			}
-			case 3: {
-				struct pollfd pf = { pp[0], POLLIN, 0 };
-				poll(&pf, 1, -1);
-				break;
-			}
-			case 4: sleep(100); break;
-			case 5: {
-				fd_set r;
-				FD_ZERO(&r);
-				FD_SET(pp[0], &r);
-				select(pp[0] + 1, &r, 0, 0, 0);
-				break;
-			}
-			case 6: {
-				pid_t g = fork();
-				if (g == 0) {
-					pause();
-					_exit(0);
-				}
-				waitpid(g, 0, 0);
-				break;
-			}
-			case 7: {
-				int l = socket(AF_UNIX, SOCK_STREAM, 0);
-				struct sockaddr_un sun = { .sun_family = AF_UNIX };
-				snprintf(sun.sun_path, sizeof sun.sun_path, "%s/kb.%d", dir, (int)getpid());
-				bind(l, (void *)&sun, sizeof sun);
-				listen(l, 1);
-				accept(l, 0, 0);
-				break;
-			}
-			}
-			_exit(0);
-		}
-		char c;
-		read(go[0], &c, 1);
-		msleep(10);
-		setpgid(p, p);
-		kill(-p, SIGKILL);
-		int st;
-		waitpid(p, &st, 0);
-		close(pp[0]);
-		close(pp[1]);
-		close(go[0]);
-		close(go[1]);
-		char sp[200];
-		snprintf(sp, sizeof sp, "%s/kb.%d", dir, (int)p);
-		unlink(sp);
-	}
 	return 0;
 }
+
+static int w_crash0(int i) { return crash_kind(0); }
+static int w_crash1(int i) { return crash_kind(1); }
+static int w_crash2(int i) { return crash_kind(2); }
+static int w_crash3(int i) { return crash_kind(3); }
+
+/* SIGKILL in a state a process can be blocked in the kernel. */
+static int kill_kind(int kind)
+{
+	int pp[2], go[2];
+	if (pipe(pp) || pipe(go))
+		return 1;
+	pid_t p = fork();
+	if (p < 0)
+		return 1;
+	if (p == 0) {
+		setpgid(0, 0); /* so the grandchild of kind 6 goes with it */
+		close(go[0]);
+		char c = 1;
+		write(go[1], &c, 1); /* about to block */
+		switch (kind) {
+		case 0: read(pp[0], &c, 1); break;
+		case 1: pause(); break;
+		case 2: {
+			sigset_t m;
+			sigemptyset(&m);
+			sigsuspend(&m);
+			break;
+		}
+		case 3: {
+			struct pollfd pf = { pp[0], POLLIN, 0 };
+			poll(&pf, 1, -1);
+			break;
+		}
+		case 4: sleep(100); break;
+		case 5: {
+			fd_set r;
+			FD_ZERO(&r);
+			FD_SET(pp[0], &r);
+			select(pp[0] + 1, &r, 0, 0, 0);
+			break;
+		}
+		case 6: {
+			pid_t g = fork();
+			if (g == 0) {
+				pause();
+				_exit(0);
+			}
+			waitpid(g, 0, 0);
+			break;
+		}
+		case 7: {
+			int l = socket(AF_UNIX, SOCK_STREAM, 0);
+			struct sockaddr_un sun = { .sun_family = AF_UNIX };
+			snprintf(sun.sun_path, sizeof sun.sun_path, "%s/kb.%d", dir, (int)getpid());
+			bind(l, (void *)&sun, sizeof sun);
+			listen(l, 1);
+			accept(l, 0, 0);
+			break;
+		}
+		}
+		_exit(0);
+	}
+	char c;
+	read(go[0], &c, 1);
+	msleep(10);
+	setpgid(p, p);
+	kill(-p, SIGKILL);
+	int st;
+	waitpid(p, &st, 0);
+	close(pp[0]);
+	close(pp[1]);
+	close(go[0]);
+	close(go[1]);
+	char sp[200];
+	snprintf(sp, sizeof sp, "%s/kb.%d", dir, (int)p);
+	unlink(sp);
+	return 0;
+}
+
+static int w_kill_blocked(int i)
+{
+	for (int kind = 0; kind < 8; kind++)
+		if (kill_kind(kind))
+			return 1;
+	return 0;
+}
+
+#define KILL_KIND(n) static int w_kill##n(int i) { return kill_kind(n); }
+KILL_KIND(0) KILL_KIND(1) KILL_KIND(2) KILL_KIND(3) KILL_KIND(4) KILL_KIND(5) KILL_KIND(6) KILL_KIND(7)
 
 static int w_orphan(int i)
 {
@@ -1175,6 +1230,539 @@ static int w_dev(int i)
 	return 0;
 }
 
+/* ---- TCP in pieces ------------------------------------------------------------------------ */
+
+static int tcp_listener(struct sockaddr_in *sin, int *l)
+{
+	socklen_t sl = sizeof *sin;
+	memset(sin, 0, sizeof *sin);
+	sin->sin_family = AF_INET;
+	sin->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	*l = socket(AF_INET, SOCK_STREAM, 0);
+	if (*l < 0 || bind(*l, (void *)sin, sizeof *sin) || listen(*l, 8) || getsockname(*l, (void *)sin, &sl))
+		return 1;
+	return 0;
+}
+
+static int m_tcp_socket(int i)
+{
+	int s = socket(AF_INET, SOCK_STREAM, 0);
+	if (s < 0)
+		return 1;
+	return close(s);
+}
+
+static int m_tcp_listen_close(int i)
+{
+	struct sockaddr_in sin;
+	int l;
+	if (tcp_listener(&sin, &l))
+		return 1;
+	return close(l);
+}
+
+static int m_tcp_connect_close_both(int i)
+{
+	struct sockaddr_in sin;
+	int l;
+	if (tcp_listener(&sin, &l))
+		return 1;
+	int c = socket(AF_INET, SOCK_STREAM, 0);
+	if (connect(c, (void *)&sin, sizeof sin))
+		return 1;
+	int a = accept(l, 0, 0);
+	if (a < 0)
+		return 1;
+	close(a);
+	close(c);
+	close(l);
+	return 0;
+}
+
+static int m_tcp_data(int i)
+{
+	struct sockaddr_in sin;
+	int l;
+	char b[2000];
+	memset(b, 1, sizeof b);
+	if (tcp_listener(&sin, &l))
+		return 1;
+	int c = socket(AF_INET, SOCK_STREAM, 0);
+	if (connect(c, (void *)&sin, sizeof sin))
+		return 1;
+	int a = accept(l, 0, 0);
+	if (a < 0)
+		return 1;
+	write(c, b, sizeof b);
+	read(a, b, sizeof b);
+	close(a);
+	close(c);
+	close(l);
+	return 0;
+}
+
+static int m_tcp_linger_reset(int i)
+{
+	struct sockaddr_in sin;
+	int l;
+	if (tcp_listener(&sin, &l))
+		return 1;
+	int c = socket(AF_INET, SOCK_STREAM, 0);
+	if (connect(c, (void *)&sin, sizeof sin))
+		return 1;
+	int a = accept(l, 0, 0);
+	if (a < 0)
+		return 1;
+	struct linger lg = { 1, 0 };
+	setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+	close(c);
+	close(a);
+	close(l);
+	return 0;
+}
+
+static int m_tcp_unaccepted(int i)
+{
+	struct sockaddr_in sin;
+	int l;
+	if (tcp_listener(&sin, &l))
+		return 1;
+	int c = socket(AF_INET, SOCK_STREAM, 0);
+	if (connect(c, (void *)&sin, sizeof sin))
+		return 1;
+	close(l); /* c is in the queue */
+	return 0; /* c is left open to exit */
+}
+
+static int m_tcp_exit_open(int i) /* connected sockets left open when the process exits */
+{
+	struct sockaddr_in sin;
+	int l;
+	if (tcp_listener(&sin, &l))
+		return 1;
+	int c = socket(AF_INET, SOCK_STREAM, 0);
+	if (connect(c, (void *)&sin, sizeof sin))
+		return 1;
+	int a = accept(l, 0, 0);
+	return a < 0;
+}
+
+/* ---- micro workloads: one operation each, to find which one leaks ------------------------- */
+
+static int m_creat(int i)
+{
+	char *p = path_of("m");
+	int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0600);
+	if (fd < 0)
+		return 1;
+	close(fd);
+	return unlink(p);
+}
+
+static int m_open_existing(int i)
+{
+	int fd = open("/etc/passwd", O_RDONLY);
+	if (fd < 0)
+		return 1;
+	return close(fd);
+}
+
+static int m_open_existing_trunc(int i)
+{
+	int fd = open("/tmp/leak-smoke/persist", O_WRONLY | O_TRUNC);
+	if (fd < 0)
+		return 1;
+	return close(fd);
+}
+
+static int m_open_existing_write(int i)
+{
+	char buf[8192];
+	memset(buf, 1, sizeof buf);
+	int fd = open("/tmp/leak-smoke/persist", O_WRONLY | O_TRUNC);
+	if (fd < 0)
+		return 1;
+	write(fd, buf, sizeof buf);
+	return close(fd);
+}
+
+static int m_creat_excl_fail(int i)
+{
+	int fd = open("/tmp/leak-smoke/persist", O_CREAT | O_EXCL | O_WRONLY, 0600);
+	if (fd >= 0)
+		return 1; /* it exists: this must fail */
+	return 0;
+}
+
+static int m_mkfifo(int i)
+{
+	char *p = path_of("mf");
+	if (mkfifo(p, 0600))
+		return 1;
+	return unlink(p);
+}
+
+static int m_creat_long_name(int i)
+{
+	char p[200];
+	snprintf(p, sizeof p, "%s/a-name-well-over-sixteen-bytes-long-%d", dir, (int)getpid());
+	int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0600);
+	if (fd < 0)
+		return 1;
+	close(fd);
+	return unlink(p);
+}
+
+static int m_unlink_open(int i)
+{
+	char *p = path_of("m");
+	int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0600);
+	if (fd < 0 || unlink(p))
+		return 1;
+	return close(fd);
+}
+
+static int m_unlink_open_exit(int i) /* unlinked, still open when the process exits */
+{
+	char *p = path_of("m");
+	int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0600);
+	if (fd < 0 || unlink(p))
+		return 1;
+	return 0;
+}
+
+static int m_write(int i)
+{
+	char *p = path_of("m");
+	char buf[8192];
+	memset(buf, 1, sizeof buf);
+	int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0600);
+	if (fd < 0)
+		return 1;
+	write(fd, buf, sizeof buf);
+	close(fd);
+	return unlink(p);
+}
+
+static int m_mkdir(int i)
+{
+	char *p = path_of("md");
+	if (mkdir(p, 0700))
+		return 1;
+	return rmdir(p);
+}
+
+static int m_symlink(int i)
+{
+	char *p = path_of("ms");
+	if (symlink("/etc/passwd", p))
+		return 1;
+	char t[64];
+	readlink(p, t, sizeof t);
+	return unlink(p);
+}
+
+static int m_rename(int i)
+{
+	char *a = path_of("ma"), *b = path_of("mb");
+	int fd = open(a, O_CREAT | O_RDWR, 0600);
+	if (fd < 0)
+		return 1;
+	close(fd);
+	if (rename(a, b))
+		return 1;
+	return unlink(b);
+}
+
+static int m_link(int i)
+{
+	char *a = path_of("ma"), *b = path_of("mb");
+	int fd = open(a, O_CREAT | O_RDWR, 0600);
+	if (fd < 0)
+		return 1;
+	close(fd);
+	if (link(a, b))
+		return 1;
+	unlink(a);
+	return unlink(b);
+}
+
+static int m_stat_missing(int i)
+{
+	struct stat st;
+	char p[160];
+	for (int k = 0; k < 40; k++) { /* more than the name cache holds, so it saturates in the warm-up */
+		snprintf(p, sizeof p, "%s/nothing.%d.%d", dir, (int)getpid(), k);
+		stat(p, &st);
+	}
+	return 0;
+}
+
+static int m_unlink_missing(int i)
+{
+	char p[160];
+	snprintf(p, sizeof p, "%s/nothing.%d", dir, (int)getpid());
+	unlink(p);
+	return 0;
+}
+
+static int m_exec_enoent(int i)
+{
+	char *argv[] = { "x", NULL }, *envp[] = { NULL };
+	execve("/nonexistent", argv, envp);
+	return 0;
+}
+
+static int m_exec_dir(int i)
+{
+	char *argv[] = { "x", NULL }, *envp[] = { NULL };
+	execve("/tmp", argv, envp);
+	return 0;
+}
+
+static int m_exec_noexec(int i)
+{
+	char *argv[] = { "x", NULL }, *envp[] = { NULL };
+	execve("/etc/passwd", argv, envp);
+	return 0;
+}
+
+static int m_exec_text(int i)
+{
+	char *p = path_of("m");
+	char *argv[] = { "x", NULL }, *envp[] = { NULL };
+	int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0755);
+	write(fd, "hello\n", 6);
+	close(fd);
+	execve(p, argv, envp);
+	return unlink(p);
+}
+
+static int m_exec_badelf(int i)
+{
+	char *p = path_of("m");
+	char *argv[] = { "x", NULL }, *envp[] = { NULL };
+	int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0755);
+	unsigned char hdr[64] = { 0x7f, 'E', 'L', 'F', 2, 1, 1, 0 };
+	hdr[16] = 2;
+	hdr[18] = 62;
+	hdr[32] = 64;
+	hdr[54] = 56;
+	hdr[56] = 4;
+	write(fd, hdr, sizeof hdr);
+	close(fd);
+	execve(p, argv, envp);
+	return unlink(p);
+}
+
+static int m_exec_badinterp(int i)
+{
+	char *p = path_of("m");
+	char *argv[] = { "x", NULL }, *envp[] = { NULL };
+	int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0755);
+	write(fd, "#!/nonexistent/interp\n", 22);
+	close(fd);
+	execve(p, argv, envp);
+	return unlink(p);
+}
+
+static int m_exec_e2big(int i)
+{
+	size_t big = 3u << 20;
+	char *envp[] = { NULL };
+	char *arg = malloc(big);
+	if (!arg)
+		return 1;
+	memset(arg, 'a', big - 1);
+	arg[big - 1] = 0;
+	char *bigv[] = { "true", arg, NULL };
+	execve("/bin/true", bigv, envp);
+	return 0;
+}
+
+static int m_exit_alarm(int i)
+{
+	alarm(60); /* pending at exit (run_child sets one too) */
+	return 0;
+}
+
+static void *thr_sleep(void *a)
+{
+	sleep(100);
+	return 0;
+}
+
+static int m_thread_blocked_sleep(int i)
+{
+	pthread_t t[4];
+	for (int k = 0; k < 4; k++)
+		if (pthread_create(&t[k], 0, thr_sleep, 0))
+			return 1;
+	msleep(5);
+	return 0;
+}
+
+static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cnd = PTHREAD_COND_INITIALIZER;
+
+static void *thr_cond(void *a)
+{
+	pthread_mutex_lock(&mtx);
+	pthread_cond_wait(&cnd, &mtx);
+	return 0;
+}
+
+static int m_thread_blocked_futex(int i)
+{
+	pthread_t t[4];
+	for (int k = 0; k < 4; k++)
+		if (pthread_create(&t[k], 0, thr_cond, 0))
+			return 1;
+	msleep(5);
+	return 0;
+}
+
+static int m_thread_running_exit(int i) /* threads running, not blocked, when the group exits */
+{
+	pthread_t t[4];
+	for (int k = 0; k < 4; k++)
+		if (pthread_create(&t[k], 0, thr_sleep, 0))
+			return 1;
+	return 0;
+}
+
+static int m_pty_open_close(int i)
+{
+	int m = posix_openpt(O_RDWR | O_NOCTTY);
+	if (m < 0)
+		return 1;
+	grantpt(m);
+	unlockpt(m);
+	char *sn = ptsname(m);
+	int s = sn ? open(sn, O_RDWR | O_NOCTTY) : -1;
+	if (s < 0)
+		return 1;
+	close(s);
+	close(m);
+	return 0;
+}
+
+static int m_pty_open_exit(int i)
+{
+	int m = posix_openpt(O_RDWR | O_NOCTTY);
+	if (m < 0)
+		return 1;
+	grantpt(m);
+	unlockpt(m);
+	char *sn = ptsname(m);
+	int s = sn ? open(sn, O_RDWR | O_NOCTTY) : -1;
+	return s < 0;
+}
+
+static int m_proc_self(int i)
+{
+	char buf[4096];
+	int fd = open("/proc/self/stat", O_RDONLY);
+	if (fd < 0)
+		return 1;
+	read(fd, buf, sizeof buf);
+	close(fd);
+	return 0;
+}
+
+static int m_proc_other_pid(int i)
+{
+	char buf[256], p[64];
+	pid_t c = fork();
+	if (c == 0) {
+		msleep(30);
+		_exit(0);
+	}
+	snprintf(p, sizeof p, "/proc/%d/stat", (int)c);
+	int fd = open(p, O_RDONLY);
+	if (fd >= 0) {
+		read(fd, buf, sizeof buf);
+		close(fd);
+	}
+	return reap(c);
+}
+
+static int m_proc_other_open_across_exit(int i)
+{
+	char buf[256], p[64];
+	pid_t c = fork();
+	if (c == 0) {
+		msleep(30);
+		_exit(0);
+	}
+	snprintf(p, sizeof p, "/proc/%d/stat", (int)c);
+	int fd = open(p, O_RDONLY);
+	if (reap(c))
+		return 1;
+	if (fd >= 0) {
+		read(fd, buf, sizeof buf);
+		close(fd);
+	}
+	return 0;
+}
+
+static int m_sysctl_read(int i)
+{
+	char buf[65536];
+	size_t len = sizeof buf;
+	sysctlbyname("kern.msgbuf", buf, &len, 0, 0);
+	len = sizeof buf;
+	sysctlbyname("vm.pagecache.list", buf, &len, 0, 0);
+	len = sizeof buf;
+	sysctlbyname("debug.syscall.stats", buf, &len, 0, 0);
+	return 0;
+}
+
+static int m_flock_wait_kill(int i)
+{
+	char *p = path_of("locks");
+	int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0600);
+	if (fd < 0)
+		return 1;
+	flock(fd, LOCK_EX);
+	pid_t w = fork();
+	if (w == 0) {
+		int f2 = open(p, O_RDWR);
+		flock(f2, LOCK_EX);
+		_exit(0);
+	}
+	msleep(10);
+	kill(w, SIGKILL);
+	waitpid(w, 0, 0);
+	close(fd);
+	return unlink(p);
+}
+
+static int m_fcntl_locks(int i)
+{
+	char *p = path_of("locks");
+	int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0600);
+	if (fd < 0)
+		return 1;
+	struct flock fl = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 100 };
+	fcntl(fd, F_SETLK, &fl);
+	fl.l_start = 200;
+	fcntl(fd, F_SETLK, &fl);
+	close(fd);
+	return unlink(p);
+}
+
+static int m_flock_unlinked_exit(int i)
+{
+	char *p = path_of("locks");
+	int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0600);
+	if (fd < 0)
+		return 1;
+	flock(fd, LOCK_EX);
+	unlink(p);
+	return 0; /* exits holding a lock on a file with no name */
+}
+
 struct work {
 	const char *name;
 	work_fn fn;
@@ -1202,7 +1790,7 @@ static const struct work works[] = {
 	{ "pipe", w_pipe, 20 },
 	{ "scm-rights", w_scm_rights, 20 },
 	{ "unix", w_unix, 20 },
-	{ "tcp", w_tcp, 10 },
+	{ "tcp", w_tcp, 40 },
 	{ "udp", w_udp, 20 },
 	{ "files", w_files, 15 },
 	{ "dirs", w_dirs, 10 },
@@ -1221,6 +1809,62 @@ static const struct work works[] = {
 	{ "wait-stop", w_wait_stop, 15 },
 	{ "locks", w_locks, 15 },
 	{ "dev", w_dev, 20 },
+	/* one operation each */
+	{ "m-creat", m_creat, 30 },
+	{ "m-tcp-socket", m_tcp_socket, 40 },
+	{ "m-tcp-listen-close", m_tcp_listen_close, 40 },
+	{ "m-tcp-connect-close-both", m_tcp_connect_close_both, 40 },
+	{ "m-tcp-data", m_tcp_data, 40 },
+	{ "m-tcp-linger-reset", m_tcp_linger_reset, 40 },
+	{ "m-tcp-unaccepted", m_tcp_unaccepted, 40 },
+	{ "m-tcp-exit-open", m_tcp_exit_open, 40 },
+	{ "m-open-existing", m_open_existing, 30 },
+	{ "m-open-existing-trunc", m_open_existing_trunc, 30 },
+	{ "m-open-existing-write", m_open_existing_write, 30 },
+	{ "m-creat-excl-fail", m_creat_excl_fail, 30 },
+	{ "m-mkfifo", m_mkfifo, 30 },
+	{ "m-creat-long-name", m_creat_long_name, 30 },
+	{ "m-unlink-open", m_unlink_open, 30 },
+	{ "m-unlink-open-exit", m_unlink_open_exit, 30 },
+	{ "m-write", m_write, 30 },
+	{ "m-mkdir", m_mkdir, 30 },
+	{ "m-symlink", m_symlink, 30 },
+	{ "m-rename", m_rename, 30 },
+	{ "m-link", m_link, 30 },
+	{ "m-stat-missing", m_stat_missing, 30 },
+	{ "m-unlink-missing", m_unlink_missing, 30 },
+	{ "m-exec-enoent", m_exec_enoent, 30 },
+	{ "m-exec-dir", m_exec_dir, 30 },
+	{ "m-exec-noexec", m_exec_noexec, 30 },
+	{ "m-exec-text", m_exec_text, 30 },
+	{ "m-exec-badelf", m_exec_badelf, 30 },
+	{ "m-exec-badinterp", m_exec_badinterp, 30 },
+	{ "m-exec-e2big", m_exec_e2big, 30 },
+	{ "m-exit-alarm", m_exit_alarm, 30 },
+	{ "m-thread-blocked-sleep", m_thread_blocked_sleep, 20 },
+	{ "m-thread-blocked-futex", m_thread_blocked_futex, 20 },
+	{ "m-thread-running-exit", m_thread_running_exit, 20 },
+	{ "m-pty-open-close", m_pty_open_close, 20 },
+	{ "m-pty-open-exit", m_pty_open_exit, 20 },
+	{ "m-proc-self", m_proc_self, 30 },
+	{ "m-proc-other-pid", m_proc_other_pid, 20 },
+	{ "m-proc-other-open-across-exit", m_proc_other_open_across_exit, 20 },
+	{ "m-sysctl-read", m_sysctl_read, 30 },
+	{ "m-flock-wait-kill", m_flock_wait_kill, 20 },
+	{ "m-fcntl-locks", m_fcntl_locks, 30 },
+	{ "m-flock-unlinked-exit", m_flock_unlinked_exit, 30 },
+	{ "m-crash-segv", w_crash0, 20 },
+	{ "m-crash-segv-core", w_crash1, 20 },
+	{ "m-crash-abort", w_crash2, 20 },
+	{ "m-crash-abort-core", w_crash3, 20 },
+	{ "m-kill-read", w_kill0, 20 },
+	{ "m-kill-pause", w_kill1, 20 },
+	{ "m-kill-sigsuspend", w_kill2, 20 },
+	{ "m-kill-poll", w_kill3, 20 },
+	{ "m-kill-sleep", w_kill4, 20 },
+	{ "m-kill-select", w_kill5, 20 },
+	{ "m-kill-wait", w_kill6, 20 },
+	{ "m-kill-accept", w_kill7, 20 },
 };
 
 /* ---- the verdict -------------------------------------------------------------------------- */
@@ -1230,37 +1874,64 @@ static long d(unsigned long after, unsigned long before)
 	return (long)after - (long)before;
 }
 
+/* Three windows of runs. What a bounded cache grows by it grows in the first (a short warm-up
+ * precedes it); a leak grows as much in the second and third. Heap use moves by whole tree nodes, so
+ * it counts only if it grew in both of the last two windows; the exact counts (frames, vnodes,
+ * files, processes, threads) count if the last window grew them. */
+static int run_window(const struct work *w, int first, int n, const char *which)
+{
+	for (int k = 0; k < n; k++)
+		if (run_child(w->fn, first + k)) {
+			printf("leak-smoke: FAIL: %s: the workload failed (%s window, run %d)\n", w->name, which, k);
+			return 2;
+		}
+	return 0;
+}
+
 static int check(const struct work *w)
 {
 	int iters = w->iters;
 	const char *e = getenv("LEAK_ITERS");
 	if (e && atoi(e) > 0)
 		iters = atoi(e);
+	int n = iters / 3 < 3 ? 3 : iters / 3;
 	for (int k = 0; k < 3; k++)
 		if (run_child(w->fn, k)) {
 			printf("leak-smoke: FAIL: %s: the workload failed (warm-up run %d)\n", w->name, k);
 			return 2;
 		}
-	struct snap a, b;
+	struct snap a, b, c, f;
 	settle(&a);
-	for (int k = 0; k < iters; k++)
-		if (run_child(w->fn, 3 + k)) {
-			printf("leak-smoke: FAIL: %s: the workload failed (run %d)\n", w->name, k);
-			return 2;
-		}
+	if (strcmp(w->name, "tcp") == 0)
+		show_tcp("before");
+	if (run_window(w, 3, n, "first"))
+		return 2;
 	settle(&b);
+	if (run_window(w, 3 + n, n, "second"))
+		return 2;
+	settle(&c);
+	if (run_window(w, 3 + 2 * n, n, "third"))
+		return 2;
+	settle(&f);
+	if (strcmp(w->name, "tcp") == 0)
+		show_tcp("after");
 
-	long heap = d(b.heap, a.heap), frames = -d(b.frames_free, a.frames_free);
-	long vnodes = d(b.vnodes, a.vnodes), files = d(b.files, a.files);
-	long procs = d(b.procs, a.procs), threads = d(b.threads, a.threads);
-	int leak = heap > 0 || frames > 0 || vnodes > 0 || files > 0 || procs > 0 || threads > 0;
-	printf("leak-smoke: %s: %s (%d runs): heap %+ld B, frames %+ld, vnodes %+ld, files %+ld, "
-	       "procs %+ld, threads %+ld; cache %+ld pages, bufs %+ld B\n",
-	       leak ? "LEAK" : "ok", w->name, iters, heap, frames, vnodes, files, procs, threads,
-	       d(b.cache_pages, a.cache_pages), d(b.bufspace, a.bufspace));
-	if (leak && iters > 0)
-		printf("leak-smoke:   per run: heap %+ld B, frames %+.2f\n", heap / iters,
-		       (double)frames / iters);
+	long heap2 = d(c.heap, b.heap), heap3 = d(f.heap, c.heap), heap1 = d(b.heap, a.heap);
+	long frames = -d(f.frames_free, c.frames_free);
+	long vnodes = d(f.vnodes, c.vnodes), files = d(f.files, c.files);
+	long procs = d(f.procs, c.procs), threads = d(f.threads, c.threads);
+	int leak = (heap2 > 0 && heap3 > 0) || frames > 0 || vnodes > 0 || files > 0 || procs > 0 || threads > 0;
+	printf("leak-smoke: %s: %s (3x%d runs): heap %+ld %+ld %+ld B per window, frames %+ld, vnodes %+ld, "
+	       "files %+ld, procs %+ld, threads %+ld; cache %+ld pages, bufs %+ld B\n",
+	       leak ? "LEAK" : "ok", w->name, n, heap1, heap2, heap3, frames, vnodes, files, procs, threads,
+	       d(f.cache_pages, c.cache_pages), d(f.bufspace, c.bufspace));
+	if (leak)
+		printf("leak-smoke:   per run: heap %+ld B, frames %+.2f\n", heap3 / n, (double)frames / n);
+	if (leak && heap3 > 0)
+		for (size_t m = 0; m < NMOD; m++)
+			if (f.mod_bytes[m] != c.mod_bytes[m] || f.mod_allocs[m] != c.mod_allocs[m])
+				printf("leak-smoke:   module %s: %+ld B in %+ld allocations\n", modules[m],
+				       d(f.mod_bytes[m], c.mod_bytes[m]), d(f.mod_allocs[m], c.mod_allocs[m]));
 	return leak;
 }
 
@@ -1268,6 +1939,16 @@ int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	mkdir(dir, 0700);
+	/* A file that is always there, for the workloads that open one that exists. */
+	int pfd = open("/tmp/leak-smoke/persist", O_CREAT | O_RDWR, 0600);
+	if (pfd >= 0)
+		close(pfd);
+	/* A small vnode table, so what the workloads churn through fills it and recycles. */
+	unsigned long maxv = 64; /* the least the setter takes */
+	sysctlbyname("kern.maxvnodes", 0, 0, &maxv, sizeof maxv);
+	/* The same for the device event queue, which nothing here reads: it holds this many, then drops. */
+	int devq = 16;
+	sysctlbyname("kern.devctl.queue", 0, 0, &devq, sizeof devq);
 	if (argc == 2 && strcmp(argv[1], "list") == 0) {
 		for (size_t k = 0; k < sizeof works / sizeof works[0]; k++)
 			printf("%s\n", works[k].name);

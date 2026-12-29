@@ -48,7 +48,7 @@ use alloc::vec::Vec;
 
 use x86_64::VirtAddr;
 use x86_64::structures::paging::{
-    FrameAllocator, Mapper, Page, PageTableFlags, PhysFrame, Size4KiB,
+    FrameAllocator, FrameDeallocator, Mapper, Page, PageTableFlags, PhysFrame, Size4KiB,
 };
 
 use crate::fs::sysv_ipc::{IPC_64, IPC_RMID, IPC_SET, IPC_STAT, RawIpcPerm};
@@ -92,8 +92,7 @@ struct ShmSegment {
     /// reports the size the caller actually asked for back through `IPC_STAT`).
     size: u64,
     /// The segment's real, eagerly-allocated backing store -- shared by every `shmat` against this
-    /// `shmid`, never reclaimed even once the segment itself is fully removed (this kernel has no
-    /// frame-deallocation path anywhere).
+    /// `shmid`, given back (`free_segment`) once the segment is removed and nothing attaches it.
     frames: Vec<PhysFrame<Size4KiB>>,
     cpid: Pid,
     lpid: Pid,
@@ -107,6 +106,17 @@ struct ShmSegment {
     /// immediately regardless -- real SysV semantics: a fresh `shmget` on that key can never find
     /// this segment again, even while old attachments are still winding down.
     marked_for_removal: bool,
+}
+
+/// Gives back a removed segment's frames. No attachment is left to map them (removal waits for
+/// `nattch` to reach zero), and the caller has dropped `SEGMENTS`.
+fn free_segment(seg: ShmSegment) {
+    with_frame_allocator(|fa| {
+        for frame in seg.frames {
+            // SAFETY: allocated by `do_shmget` for this segment alone; no page table maps it.
+            unsafe { fa.deallocate_frame(frame) };
+        }
+    });
 }
 
 fn check_access(s: &ShmSegment, uid: u32, gid: u32, want_write: bool) -> bool {
@@ -202,7 +212,13 @@ pub(crate) fn do_shmget(key: u64, size: u64, shmflg: u64) -> Result<u64, u64> {
     let frames = with_frame_allocator(|fa| -> Result<Vec<PhysFrame<Size4KiB>>, u64> {
         let mut frames = Vec::with_capacity(page_count);
         for _ in 0..page_count {
-            let frame = fa.allocate_frame().ok_or(ENOMEM)?;
+            let Some(frame) = fa.allocate_frame() else {
+                for frame in frames {
+                    // SAFETY: allocated just above and given to nothing.
+                    unsafe { fa.deallocate_frame(frame) };
+                }
+                return Err(ENOMEM);
+            };
             // Real SysV shm guarantees zero-filled pages on first attach, matching anonymous
             // mmap's own guarantee (crate::process::mm::do_mmap's identical reasoning) -- zeroed
             // once, up front, since these frames are shared and only ever allocated here.
@@ -418,10 +434,11 @@ pub(crate) fn do_shmdt(shmaddr: u64) -> Result<u64, u64> {
             key_to_remove = Some(seg.key);
         }
     }
-    if key_to_remove.is_some() {
-        segs.remove(&shmid);
-    }
+    let removed = if key_to_remove.is_some() { segs.remove(&shmid) } else { None };
     drop(segs);
+    if let Some(seg) = removed {
+        free_segment(seg);
+    }
     if let Some(key) = key_to_remove
         && key != IPC_PRIVATE
     {
@@ -441,6 +458,7 @@ pub(crate) fn detach_all_for_exit(space: &AddressSpace) {
     }
     let mut segs = SEGMENTS.lock();
     let mut keys_to_remove: Vec<i32> = Vec::new();
+    let mut removed: Vec<ShmSegment> = Vec::new();
     for (_, shmid) in &attach_list {
         let mut remove_now = false;
         let mut key = IPC_PRIVATE;
@@ -453,13 +471,16 @@ pub(crate) fn detach_all_for_exit(space: &AddressSpace) {
             }
         }
         if remove_now {
-            segs.remove(shmid);
+            removed.extend(segs.remove(shmid));
             if key != IPC_PRIVATE {
                 keys_to_remove.push(key);
             }
         }
     }
     drop(segs);
+    for seg in removed {
+        free_segment(seg);
+    }
     if !keys_to_remove.is_empty() {
         let mut keys = KEYS.lock();
         for key in keys_to_remove {
@@ -583,12 +604,16 @@ pub(crate) fn do_shmctl(id: u64, cmd: u64, arg: u64) -> Result<u64, u64> {
                 return Err(EACCES);
             }
             let key = s.key;
-            if s.nattch == 0 {
-                segs.remove(&shmid);
+            let removed = if s.nattch == 0 {
+                segs.remove(&shmid)
             } else {
                 s.marked_for_removal = true;
-            }
+                None
+            };
             drop(segs);
+            if let Some(seg) = removed {
+                free_segment(seg);
+            }
             if key != IPC_PRIVATE {
                 KEYS.lock().remove(&key);
             }

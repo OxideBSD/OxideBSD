@@ -192,6 +192,7 @@ fn parse_dotted_quad(text: &[u8]) -> Option<[u8; 4]> {
 
 const PF_INET: i32 = 2;
 const IPPROTO_IP: i32 = 0;
+const IPPROTO_TCP: i32 = 6;
 const ENETUNREACH: i64 = 101;
 
 /// A string being set: the bytes up to the first NUL.
@@ -356,6 +357,23 @@ fn populate(t: &mut BTreeMap<Vec<i32>, Oid>) {
     // gateway on rl0's subnet: anything else is ENETUNREACH, as route(8) reports it on the BSDs.
     let inet = add_node(t, &net, Some(PF_INET), "inet", "Internet Family");
     let ip = add_node(t, &inet, Some(IPPROTO_IP), "ip", "IP");
+    // TCP's sockets by state (`netinet::tcp::describe_sockets`): the leak check's view of them.
+    let tcp = add_node(t, &inet, Some(IPPROTO_TCP), "tcp", "TCP");
+    add_leaf(
+        t,
+        &tcp,
+        Leaf {
+            number: None,
+            name: "sockets",
+            kind: CTLTYPE_STRING,
+            fmt: "A",
+            flags: CTLFLAG_RD,
+            descr: "TCP sockets in the table, by kind and state",
+            get: || string(crate::netinet::tcp::describe_sockets().as_bytes()),
+            set: None,
+        },
+    );
+
     add_leaf(
         t,
         &ip,

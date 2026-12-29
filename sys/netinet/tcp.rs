@@ -51,6 +51,9 @@ const HALF_OPEN_MAX: usize = 1024;
 /// (60 s). Nothing the peer sends extends it: otherwise finished handshakes, cheap to make from a
 /// real address, could hold a listener's queue full for good.
 static ACCEPT_QUEUE_TICKS: AtomicU64 = AtomicU64::new(60 * 100);
+/// How long a connection its user has closed may wait in FIN_WAIT_2 for the peer's FIN: a peer that
+/// never sends it must not hold the connection for good (BSD's `tcp_fast_finwait2_recycle`).
+const FIN_WAIT_2_TICKS: u64 = 60 * 100;
 /// `SO_KEEPALIVE` (FreeBSD's `keepidle`, `keepintvl` and `keepcnt`): after 2 h with nothing heard, a
 /// probe every 75 s, and after 8 unanswered the connection ends with `ETIMEDOUT`.
 static KEEP_IDLE_TICKS: AtomicU64 = AtomicU64::new(7200 * 100);
@@ -117,11 +120,19 @@ struct Connection {
     idle_deadline: Option<u64>,
     /// Keepalive probes sent since the peer was last heard.
     keep_probes: u32,
+    /// Its user has closed it (`detach`): nothing will ever read or close it again, so the stack
+    /// itself forgets it when the closing handshake ends or times out.
+    orphan: bool,
+    /// An orphan in FIN_WAIT_2 is forgotten at this tick if the peer's FIN hasn't come.
+    fin_wait2_deadline: Option<u64>,
 }
 
 impl Connection {
     fn timer_due(&self, now: u64) -> bool {
-        [self.retransmit_deadline, self.queued_deadline, self.idle_deadline].into_iter().flatten().any(|d| now >= d)
+        [self.retransmit_deadline, self.queued_deadline, self.idle_deadline, self.fin_wait2_deadline]
+            .into_iter()
+            .flatten()
+            .any(|d| now >= d)
     }
 
     /// The connection is established, or the peer was just heard.
@@ -344,14 +355,46 @@ fn half_open_count(state: &TcpState, port: Option<u16>) -> usize {
         .count()
 }
 
-/// Whether a connection is one nothing owns yet: it is mid-handshake, or finished it and is waiting
-/// in a listener's queue. No process has its id, so nothing will ever read an error left for it.
+/// Whether nothing will ever read an error left for a connection: it is mid-handshake, or finished
+/// it and is waiting in a listener's queue (no process has its id yet), or its user has closed it
+/// (`orphan`: `detach` already cleared what was there, so an error stored now would stay for good).
 fn is_unowned(state: &TcpState, real_fd: u64) -> bool {
-    state.listeners.values().any(|l| {
+    matches!(state.sockets.get(&real_fd), Some(TcpSocket::Connection(c)) if c.orphan)
+        || state.listeners.values().any(|l| {
         matches!(state.sockets.get(l), Some(TcpSocket::Listener(l)) if l.pending.contains(&real_fd))
     }) || matches!(
         state.sockets.get(&real_fd),
         Some(TcpSocket::Connection(Connection { state: ConnState::SynReceived, .. }))
+    )
+}
+
+/// The sockets in the table by kind and state, as `net.inet.tcp.sockets` prints them: what the leak
+/// check reads to see whether a connection outlived the processes that used it.
+pub fn describe_sockets() -> alloc::string::String {
+    let state = STATE.lock();
+    let (mut unbound, mut listeners) = (0, 0);
+    let mut by_state = [0usize; 8];
+    for socket in state.sockets.values() {
+        match socket {
+            TcpSocket::Unbound { .. } => unbound += 1,
+            TcpSocket::Listener(_) => listeners += 1,
+            TcpSocket::Connection(c) => by_state[c.state as usize] += 1,
+        }
+    }
+    alloc::format!(
+        "total={} unbound={} listen={} synsent={} synrcvd={} established={} finwait1={} finwait2={} closewait={} lastack={} closed={} connections={}",
+        state.sockets.len(),
+        unbound,
+        listeners,
+        by_state[ConnState::SynSent as usize],
+        by_state[ConnState::SynReceived as usize],
+        by_state[ConnState::Established as usize],
+        by_state[ConnState::FinWait1 as usize],
+        by_state[ConnState::FinWait2 as usize],
+        by_state[ConnState::CloseWait as usize],
+        by_state[ConnState::LastAck as usize],
+        by_state[ConnState::Closed as usize],
+        state.connections.len(),
     )
 }
 
@@ -456,14 +499,20 @@ fn send_fin_and_transition(real_fd: u64, next_state: ConnState) {
 pub fn check_retransmits() {
     let now = crate::cpu::interrupts::ticks();
     for fd in due_timers() {
-        let (retransmit, queued, idle) = match STATE.lock().sockets.get(&fd) {
+        let (retransmit, queued, idle, fin_wait2) = match STATE.lock().sockets.get(&fd) {
             Some(TcpSocket::Connection(c)) => (
                 c.retransmit_deadline.is_some_and(|d| now >= d),
                 c.queued_deadline.is_some_and(|d| now >= d),
                 c.idle_deadline.is_some_and(|d| now >= d),
+                c.fin_wait2_deadline.is_some_and(|d| now >= d),
             ),
             _ => continue,
         };
+        if fin_wait2 {
+            teardown(&mut STATE.lock(), fd);
+            STATE.lock().errors.remove(&fd);
+            continue;
+        }
         if queued {
             expire_unaccepted(fd);
             continue;
@@ -517,8 +566,11 @@ fn keepalive(real_fd: u64) {
             return;
         }
         if conn.keep_probes >= KEEP_COUNT {
+            let unowned = is_unowned(&state, real_fd);
             teardown(&mut state, real_fd);
-            state.errors.insert(real_fd, ETIMEDOUT);
+            if !unowned {
+                state.errors.insert(real_fd, ETIMEDOUT);
+            }
             return;
         }
         conn.keep_probes += 1;
@@ -690,6 +742,8 @@ fn handle_new_syn(local_ip: Ipv4Addr, local_port: u16, remote_ip: Ipv4Addr, remo
             queued_deadline: None,
             idle_deadline: None,
             keep_probes: 0,
+            orphan: false,
+            fin_wait2_deadline: None,
     };
     {
         let mut state = STATE.lock();
@@ -852,6 +906,7 @@ fn handle_syn_received(real_fd: u64, ack: u32, flags: u8) {
 }
 
 fn process_established(real_fd: u64, seq: u32, ack: u32, flags: u8, data: &[u8]) {
+    let finished;
     let outcome = {
         let mut state = STATE.lock();
         let Some(TcpSocket::Connection(conn)) = state.sockets.get_mut(&real_fd) else {
@@ -892,6 +947,9 @@ fn process_established(real_fd: u64, seq: u32, ack: u32, flags: u8, data: &[u8])
             conn.retransmit_count = 0;
             if conn.state == ConnState::FinWait1 {
                 conn.state = ConnState::FinWait2;
+                if conn.orphan {
+                    conn.fin_wait2_deadline = Some(crate::cpu::interrupts::ticks() + FIN_WAIT_2_TICKS);
+                }
             }
         }
 
@@ -918,6 +976,8 @@ fn process_established(real_fd: u64, seq: u32, ack: u32, flags: u8, data: &[u8])
         // connection up.
         let probe = data.is_empty() && flags & FLAG_ACK != 0 && seq == conn.recv_next.wrapping_sub(1);
         let should_ack = !data.is_empty() || flags & FLAG_FIN != 0 || probe;
+        // An orphan that got the peer's FIN is done: nobody holds it to close it (no TIME_WAIT here).
+        finished = conn.orphan && conn.state == ConnState::Closed;
         (
             should_ack,
             conn.local_ip,
@@ -932,6 +992,12 @@ fn process_established(real_fd: u64, seq: u32, ack: u32, flags: u8, data: &[u8])
     let (should_ack, li, lp, ri, rp, sn, rn, window) = outcome;
     if should_ack {
         let _ = send_segment(li, lp, ri, rp, sn, rn, FLAG_ACK, window, &[]);
+    }
+    if finished {
+        let mut state = STATE.lock();
+        teardown(&mut state, real_fd);
+        state.errors.remove(&real_fd);
+        return;
     }
     try_send(real_fd);
 }
@@ -1009,6 +1075,11 @@ impl Protocol for Tcp {
             Some(TcpSocket::Connection(conn)) => Some(conn.state),
             _ => None,
         };
+        if matches!(conn_state, Some(ConnState::Established | ConnState::CloseWait))
+            && let Some(TcpSocket::Connection(conn)) = state.sockets.get_mut(&so)
+        {
+            conn.orphan = true; // the closing handshake now runs with no owner
+        }
         match conn_state {
             Some(ConnState::Established) => {
                 drop(state);
@@ -1102,6 +1173,8 @@ impl Protocol for Tcp {
             queued_deadline: None,
             idle_deadline: None,
             keep_probes: 0,
+            orphan: false,
+            fin_wait2_deadline: None,
         };
         {
             let mut state = STATE.lock();
