@@ -1,0 +1,40 @@
+# Host-side mutation fuzzer for the parsers the kernel and userland share (tools/hostfuzz/README
+# in main.rs). Its own workspace: `cd tools/hostfuzz && cargo run --release -- [target] [iters]`.
+[package]
+name = "hostfuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+part = { package = "libpart", path = "../../lib/libpart" }
+oxfs_format = { path = "../../lib/liboxfs" }
+cd9660_format = { path = "../../lib/libcd9660" }
+msdosfs_format = { path = "../../lib/libmsdosfs" }
+mtree = { path = "../../lib/libmtree" }
+getcap = { path = "../../lib/libgetcap" }
+logincap = { path = "../../lib/liblogincap" }
+libcertstore = { path = "../../lib/libcertstore" }
+efivar = { package = "libefivar", path = "../../lib/libefivar" }
+mode = { path = "../../lib/libmode" }
+posixre = { package = "regex_posix", path = "../../lib/libregex" }
+libcron = { path = "../../lib/libcron" }
+fstab = { path = "../../lib/libfstab" }
+pwd = { path = "../../lib/libpwd" }
+grp = { path = "../../lib/libgrp" }
+ttyent = { path = "../../lib/libttyent" }
+syslog = { path = "../../lib/libsyslog" }
+liboxdoc = { path = "../../lib/liboxdoc" }
+libsh = { path = "../../lib/libsh" }
+flate = { path = "../../lib/libz" }
+
+[patch.crates-io]
+libc = { git = "https://github.com/OxideBSD/libc-crate-oxidebsd.git", branch = "oxidebsd" }
+
+[profile.release]
+debug = true
+overflow-checks = true
+debug-assertions = true
+panic = "unwind"
