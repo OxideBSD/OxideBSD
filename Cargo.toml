@@ -70,6 +70,7 @@ members = [
   "regress/bin-syscall-smoke",
   "regress/tz-syscall-smoke",
   "regress/kern-syscall-smoke",
+  "regress/leak-check-syscall-smoke",
   "regress/msdosfs-syscall-smoke",
   "regress/cd9660-syscall-smoke",
   "regress/openssl-syscall-smoke",
@@ -517,6 +518,10 @@ harness = false
 
 [[test]]
 name = "kern_syscall_smoke"
+harness = false
+
+[[test]]
+name = "leak_check_syscall_smoke"
 harness = false
 
 [[test]]

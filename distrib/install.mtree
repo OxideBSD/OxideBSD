@@ -49,6 +49,9 @@
 ./usr/tests/kern type=dir
 ./usr/tests/kern/run.sh type=file src=regress/kern-syscall-smoke/run.sh
 ./usr/tests/kern/kern-smoke type=file src=artifact:OXFS_KERN_SMOKE_ELF_PATH
+./usr/tests/leak type=dir
+./usr/tests/leak/run.sh type=file src=regress/leak-check-syscall-smoke/run.sh
+./usr/tests/leak/leak-smoke type=file src=artifact:OXFS_LEAK_SMOKE_ELF_PATH
 ./usr/tests/msdosfs type=dir
 ./usr/tests/msdosfs/run.sh type=file src=regress/msdosfs-syscall-smoke/run.sh
 ./usr/tests/cd9660 type=dir

@@ -125,6 +125,10 @@ No libtest. Tests boot in QEMU and report through `isa-debug-exit` (`sys/qemu.rs
   `tools/fuzz_page_history.py` (what a trace did to one page), `tools/sample_rip.py` (where a hung
   guest is, via `OXIDEBSD_QEMU_MONITOR`). A hang the watchdog can't report is a guest idle with every
   process asleep, or one masked loop: sample `RIP` before guessing.
+- **Leak check** (`tests/leak_check_syscall_smoke.rs`, `regress/leak-smoke/main.c`): each workload runs in
+  children that exit, and `vm.kheap.used`, free frames, vnodes, open files and the process table must not
+  grow past a warm-up. A new kernel resource gets a workload; a known leak goes in `run.sh`'s `KNOWN`
+  (empty is the goal) and in CLEANUP.md.
 - **POSIX pilot** (`tests/posix_conformance_smoke.rs`, full Open POSIX Test Suite) is the main
   regression and bug-finding check; its pass rate is not a conformance measure. Run with `scripts/run_posix_pilot_supervised.sh [--reset]`.
   `POSIX_PILOT_CANARY_ONLY=1` runs the curated regression subset. When the supervisor excludes a

@@ -1238,6 +1238,13 @@ fn reserve_pid(pid: Pid) {
 /// tree nodes can move on insert/remove, but a `Box`'s own heap allocation never does. Holding this
 /// lock across a context switch would only be released whenever that exact stack next resumes —
 /// a real deadlock risk if the switched-to process needs this same lock, which it always will.
+/// `(processes, threads)` in the table now: leaders, then every entry, zombies and kernel
+/// threads included (`kern.nprocs`, `kern.nthreads`).
+pub(crate) fn process_counts() -> (usize, usize) {
+    let table = table().lock();
+    (table.values().filter(|p| p.pid == p.tgid).count(), table.len())
+}
+
 pub(crate) fn table() -> &'static Mutex<BTreeMap<Pid, Box<Process>>> {
     &PROCESS_TABLE
 }

@@ -433,6 +433,7 @@ fn main() {
     build_userland_crate("bin-syscall-smoke", "BIN_SYSCALL_SMOKE_ELF_PATH");
     build_userland_crate("tz-syscall-smoke", "TZ_SYSCALL_SMOKE_ELF_PATH");
     build_userland_crate("kern-syscall-smoke", "KERN_SYSCALL_SMOKE_ELF_PATH");
+    build_userland_crate("leak-check-syscall-smoke", "LEAK_CHECK_SYSCALL_SMOKE_ELF_PATH");
     build_userland_crate("msdosfs-syscall-smoke", "MSDOSFS_SYSCALL_SMOKE_ELF_PATH");
     build_userland_crate("cd9660-syscall-smoke", "CD9660_SYSCALL_SMOKE_ELF_PATH");
     build_userland_crate("openssl-syscall-smoke", "OPENSSL_SYSCALL_SMOKE_ELF_PATH");
@@ -812,6 +813,7 @@ fn main() {
     let wx_plain_elf_path = build_clang_pie("wx-needed", "wx-plain", &[]);
     let tz_smoke_elf_path = build_c_pie(&musl_sysroot, "tz-smoke");
     let kern_smoke_elf_path = build_c_pie(&musl_sysroot, "kern-smoke");
+    let leak_smoke_elf_path = build_c_pie(&musl_sysroot, "leak-smoke");
     let ppoll_smoke_elf_path = build_c_pie(&musl_sysroot, "ppoll-smoke");
     let fd_smoke_elf_path = build_c_pie(&musl_sysroot, "fd-smoke");
     let tty_smoke_elf_path = build_c_pie(&musl_sysroot, "tty-smoke");
@@ -1097,6 +1099,7 @@ fn main() {
         ("OXFS_TZSETUP_ELF_PATH", tzsetup_elf_path.to_str().unwrap()),
         ("OXFS_TZ_SMOKE_ELF_PATH", tz_smoke_elf_path.to_str().unwrap()),
         ("OXFS_KERN_SMOKE_ELF_PATH", kern_smoke_elf_path.to_str().unwrap()),
+        ("OXFS_LEAK_SMOKE_ELF_PATH", leak_smoke_elf_path.to_str().unwrap()),
         ("OXFS_INIT_SMOKE_ELF_PATH", init_smoke_elf_path.to_str().unwrap()),
         ("OXFS_INIT_RESPAWN_SMOKE_ELF_PATH", init_respawn_smoke_elf_path.to_str().unwrap()),
         ("OXFS_CRED_SMOKE_ELF_PATH", cred_smoke_elf_path.to_str().unwrap()),
@@ -1169,6 +1172,7 @@ fn main() {
         "usr.sbin/periodic",
         "regress/tz-syscall-smoke/run.sh",
         "regress/kern-syscall-smoke/run.sh",
+        "regress/leak-check-syscall-smoke/run.sh",
         "regress/msdosfs-syscall-smoke/run.sh",
         "regress/cd9660-syscall-smoke/run.sh",
         "regress/openssl-syscall-smoke/run.sh",

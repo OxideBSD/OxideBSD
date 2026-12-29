@@ -74,6 +74,11 @@ pub fn heap_used() -> usize {
     ALLOCATOR.inner.lock().used()
 }
 
+/// Bytes of address space the kernel heap spans.
+pub fn heap_size() -> usize {
+    ALLOCATOR.inner.lock().size()
+}
+
 unsafe impl GlobalAlloc for Locked<Heap> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         self.inner

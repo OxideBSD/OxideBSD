@@ -1155,6 +1155,26 @@ fn populate(t: &mut BTreeMap<Vec<i32>, Oid>) {
         add_leaf(t, &vfs, Leaf { number: None, name, kind: CTLTYPE_ULONG, fmt: "LU", flags: CTLFLAG_RD, descr, get, set: None });
     }
 
+    // What the leak check (`tests/leak_check_syscall_smoke.rs`) compares across a workload. The
+    // heap's frames are mapped once at boot, so `vm.stats.vm.v_free_count` cannot show a leak in
+    // it: its own use can.
+    let kheap = add_node(t, &vm, None, "kheap", "Kernel heap");
+    let heap: [(&'static str, &'static str, Getter); 2] = [
+        ("size", "Bytes of address space the kernel heap spans", || ulong(crate::memory::allocator::heap_size() as u64)),
+        ("used", "Bytes the kernel heap has handed out now", || ulong(crate::memory::allocator::heap_used() as u64)),
+    ];
+    for (name, descr, get) in heap {
+        add_leaf(t, &kheap, Leaf { number: None, name, kind: CTLTYPE_ULONG, fmt: "LU", flags: CTLFLAG_RD, descr, get, set: None });
+    }
+    let tables: [(&'static str, &'static str, Getter); 3] = [
+        ("openfiles", "Open file descriptions in the system", || uint(crate::fs::fd::open_descriptions() as u64)),
+        ("nprocs", "Processes (thread group leaders, zombies included)", || uint(crate::process::process_counts().0 as u64)),
+        ("nthreads", "Threads, kernel threads and zombies included", || uint(crate::process::process_counts().1 as u64)),
+    ];
+    for (name, descr, get) in tables {
+        add_leaf(t, &kern, Leaf { number: None, name, kind: CTLTYPE_UINT, fmt: "IU", flags: CTLFLAG_RD, descr, get, set: None });
+    }
+
     // tmpfs's memory reserve (`module::oxidebsd_tmpfs_page_alloc`), FreeBSD's name.
     let tmpfs = add_node(t, &vfs, None, "tmpfs", "tmpfs file system");
     add_leaf(

@@ -1236,6 +1236,11 @@ pub(crate) extern "C" fn oxidebsd_fd_at(pid: u64, index: u64) -> i64 {
         .unwrap_or(-1)
 }
 
+/// Open file descriptions in the system (`kern.openfiles`).
+pub(crate) fn open_descriptions() -> usize {
+    DESCRIPTIONS.lock().len()
+}
+
 /// Registers fd 0/1/2 under `BOOTSTRAP_PID`: one read-write description of the console
 /// terminal, `ttyv0` (TTY.md §6.1), inherited by every process the kernel spawns through
 /// `fork_inherit(BOOTSTRAP_PID, pid)`.

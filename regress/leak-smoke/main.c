@@ -1,0 +1,1292 @@
+/*
+ * leak-smoke: the kernel leak check (OxideBSD-doc ROADMAP.md §3.11: "no memory leaks in the
+ * kernel, libc or userland"). A leak is memory that stays gone after everything that used it has
+ * exited, so each workload here runs in a child that exits, many times, and the kernel's own
+ * counters are read around the run:
+ *
+ *     warm up (3 runs)  ->  settle  ->  snapshot  ->  N runs  ->  settle  ->  snapshot
+ *
+ * The warm-up lets bounded caches (the page cache, the buffer cache, vnodes, the name cache) fill
+ * first, so what grows past it is growth without a bound. `leak-smoke <name>` runs one workload,
+ * `leak-smoke list` prints the names; /usr/tests/leak/run.sh runs them all. Exit status: 0 no
+ * leak, 1 a leak, 2 the workload itself failed or a usage error.
+ *
+ * Counters (sysctl): vm.kheap.used (the kernel heap's frames are mapped once at boot, so only its
+ * own use shows a leak in it), free frames, vnodes, open file descriptions, processes, threads.
+ * The page cache and the buffer cache are printed, not judged: they are bounded by design.
+ */
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <mqueue.h>
+#include <sys/file.h>
+#include <sys/ipc.h>
+#include <sys/mman.h>
+#include <sys/msg.h>
+#include <sys/resource.h>
+#include <sys/select.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sysctl.h>
+#include <sys/random.h>
+#include <sys/time.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+
+static const char *dir = "/tmp/leak-smoke";
+
+static void msleep(int ms)
+{
+	struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+	nanosleep(&ts, NULL);
+}
+
+static char *path_of(const char *what)
+{
+	static char buf[4][128];
+	static int n;
+	char *p = buf[n++ & 3];
+	snprintf(p, 128, "%s/%s.%d", dir, what, (int)getpid());
+	return p;
+}
+
+/* ---- the counters ------------------------------------------------------------------------- */
+
+struct snap {
+	unsigned long heap, frames_free, frames_wired, vnodes, files, procs, threads;
+	unsigned long cache_pages, bufspace;
+};
+
+static unsigned long get(const char *name)
+{
+	union { unsigned u; unsigned long l; } v = { 0 };
+	size_t len = sizeof v;
+	if (sysctlbyname(name, &v, &len, 0, 0) < 0) {
+		fprintf(stderr, "leak-smoke: sysctl %s: %s\n", name, strerror(errno));
+		exit(2);
+	}
+	return len == sizeof v.u ? v.u : v.l;
+}
+
+static void snap(struct snap *s)
+{
+	s->heap = get("vm.kheap.used");
+	s->frames_free = get("vm.stats.vm.v_free_count");
+	s->frames_wired = get("vm.stats.vm.v_wire_count");
+	s->vnodes = get("vfs.numvnodes");
+	s->files = get("kern.openfiles");
+	s->procs = get("kern.nprocs");
+	s->threads = get("kern.nthreads");
+	s->cache_pages = get("vm.pagecache.pages");
+	s->bufspace = get("vfs.bufspace");
+}
+
+/* Waits for work the kernel finishes later (deferred releases, reaping, the tick's own tasks). */
+static void settle(struct snap *s)
+{
+	sync();
+	for (int i = 0; i < 40; i++) {
+		struct snap a, b;
+		msleep(100);
+		snap(&a);
+		msleep(100);
+		snap(&b);
+		if (a.heap == b.heap && a.frames_free == b.frames_free && a.files == b.files &&
+		    a.procs == b.procs && a.vnodes == b.vnodes) {
+			*s = b;
+			return;
+		}
+	}
+	snap(s);
+}
+
+/* ---- running a workload ------------------------------------------------------------------- */
+
+typedef int (*work_fn)(int i);
+
+/* One run: in a child that exits, so what it leaves behind is the kernel's to give back. */
+static int run_child(work_fn fn, int i)
+{
+	pid_t pid = fork();
+	if (pid < 0)
+		return -1;
+	if (pid == 0) {
+		alarm(60); /* a hang kills the child, not the check */
+		_exit(fn(i));
+	}
+	int status = -1;
+	waitpid(pid, &status, 0);
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+
+/* ---- the workloads ------------------------------------------------------------------------ */
+
+static int reap(pid_t p)
+{
+	int st = -1;
+	if (waitpid(p, &st, 0) != p)
+		return 1;
+	return !(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
+static int w_fork(int i)
+{
+	for (int k = 0; k < 4; k++) {
+		pid_t p = fork();
+		if (p < 0)
+			return 1;
+		if (p == 0)
+			_exit(0);
+		if (reap(p))
+			return 1;
+	}
+	return 0;
+}
+
+static int w_forkcow(int i)
+{
+	size_t len = 2u << 20;
+	char *m = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	if (m == MAP_FAILED)
+		return 1;
+	memset(m, 1, len);
+	pid_t p = fork();
+	if (p < 0)
+		return 1;
+	if (p == 0) {
+		memset(m, 2, len / 2); /* copies half; the rest stays shared until exit */
+		_exit(0);
+	}
+	return reap(p);
+}
+
+static int exec_wait(const char *path, char *const argv[], int vfork_it)
+{
+	pid_t p = vfork_it ? vfork() : fork();
+	if (p < 0)
+		return 1;
+	if (p == 0) {
+		int fd = open("/dev/null", O_WRONLY);
+		if (fd >= 0) {
+			dup2(fd, 1);
+			dup2(fd, 2);
+		}
+		execv(path, argv);
+		_exit(127);
+	}
+	return reap(p);
+}
+
+static int w_exec_static(int i)
+{
+	char *argv[] = { "true", NULL };
+	return exec_wait("/bin/true", argv, 0);
+}
+
+static int w_exec_dynamic(int i)
+{
+	char *argv[] = { "id", NULL };
+	return exec_wait("/usr/bin/id", argv, 0);
+}
+
+static int w_vfork(int i)
+{
+	char *argv[] = { "true", NULL };
+	if (exec_wait("/bin/true", argv, 1))
+		return 1;
+	pid_t p = vfork();
+	if (p < 0)
+		return 1;
+	if (p == 0)
+		_exit(0);
+	return reap(p);
+}
+
+/* execve that fails, at every point it can: nothing it built may stay behind. */
+static int w_exec_fail(int i)
+{
+	char *argv[] = { "x", NULL };
+	char *envp[] = { NULL };
+	char *p = path_of("execfail");
+	int fd;
+
+	execve("/nonexistent", argv, envp);
+	execve("/tmp", argv, envp);
+	execve("/etc/passwd", argv, envp); /* not executable */
+
+	fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0755); /* no #!, not an ELF */
+	write(fd, "hello\n", 6);
+	close(fd);
+	execve(p, argv, envp);
+
+	fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0755); /* an ELF header with nothing behind it */
+	unsigned char hdr[64] = { 0x7f, 'E', 'L', 'F', 2, 1, 1, 0 };
+	hdr[16] = 2; /* ET_EXEC */
+	hdr[18] = 62; /* x86-64 */
+	hdr[32] = 64; /* e_phoff */
+	hdr[54] = 56; /* e_phentsize */
+	hdr[56] = 4; /* e_phnum, past the end of the file */
+	write(fd, hdr, sizeof hdr);
+	close(fd);
+	execve(p, argv, envp);
+
+	fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0755); /* a #! naming nothing */
+	write(fd, "#!/nonexistent/interp\n", 22);
+	close(fd);
+	execve(p, argv, envp);
+
+	size_t big = 3u << 20; /* E2BIG */
+	char *arg = malloc(big);
+	if (arg) {
+		memset(arg, 'a', big - 1);
+		arg[big - 1] = 0;
+		char *bigv[] = { "true", arg, NULL };
+		execve("/bin/true", bigv, envp);
+		free(arg);
+	}
+	unlink(p);
+	return 0;
+}
+
+static int w_mmap_anon(int i)
+{
+	size_t len = 4u << 20;
+	char *m = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	if (m == MAP_FAILED)
+		return 1;
+	for (size_t o = 0; o < len; o += 4096)
+		m[o] = 1;
+	mprotect(m, len / 4, PROT_READ);
+	munmap(m + len / 2, len / 8); /* a hole */
+	void *n = mmap(0, len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	(void)n; /* PROT_NONE, left for exit */
+	return 0; /* the rest stays mapped */
+}
+
+static int w_mmap_shared_anon(int i)
+{
+	size_t len = 1u << 20;
+	char *m = mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+	if (m == MAP_FAILED)
+		return 1;
+	memset(m, 1, len);
+	pid_t p = fork();
+	if (p < 0)
+		return 1;
+	if (p == 0) {
+		memset(m, 2, len);
+		_exit(0);
+	}
+	if (reap(p))
+		return 1;
+	if (m[100] != 2)
+		return 1;
+	munmap(m, len / 2); /* half goes, half stays for exit */
+	return 0;
+}
+
+/* CLEANUP.md §3: "a shared file mapping's pages appear not to be freed". */
+static int w_mmap_file_shared(int i)
+{
+	size_t len = 1u << 20;
+	char *p = path_of("mapshared");
+	int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0600);
+	if (fd < 0 || ftruncate(fd, len) < 0)
+		return 1;
+	char *m = mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (m == MAP_FAILED)
+		return 1;
+	for (size_t o = 0; o < len; o += 4096)
+		m[o] = (char)o;
+	msync(m, len, MS_SYNC);
+	munmap(m, len / 2);
+	close(fd);
+	unlink(p); /* the other half is still mapped, and now nameless */
+	return 0;
+}
+
+static int w_mmap_file_shared_unmapped(int i)
+{
+	size_t len = 1u << 20;
+	char *p = path_of("mapshared2");
+	int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0600);
+	if (fd < 0 || ftruncate(fd, len) < 0)
+		return 1;
+	for (int k = 0; k < 3; k++) {
+		char *m = mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		if (m == MAP_FAILED)
+			return 1;
+		for (size_t o = 0; o < len; o += 4096)
+			m[o] = (char)k;
+		munmap(m, len);
+	}
+	close(fd);
+	unlink(p);
+	return 0;
+}
+
+static int w_mmap_file_private(int i)
+{
+	size_t len = 512u << 10;
+	char *p = path_of("mapprivate");
+	int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0600);
+	if (fd < 0 || ftruncate(fd, len) < 0)
+		return 1;
+	char *m = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+	if (m == MAP_FAILED)
+		return 1;
+	for (size_t o = 0; o < len; o += 4096)
+		m[o] = 1; /* each write copies */
+	pid_t c = fork();
+	if (c == 0) {
+		m[0] = 9;
+		_exit(0);
+	}
+	if (reap(c))
+		return 1;
+	close(fd);
+	unlink(p);
+	return 0; /* still mapped */
+}
+
+/* CLEANUP.md §3: a cache entry stays in use until exit, and writing a mapped file holds copies. */
+static int w_pagecache(int i)
+{
+	size_t len = 256u << 10;
+	char *p = path_of("pcache");
+	char *buf = malloc(len);
+	if (!buf)
+		return 1;
+	int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0600);
+	if (fd < 0)
+		return 1;
+	for (int k = 0; k < 6; k++) {
+		memset(buf, 'a' + k, len);
+		if (pwrite(fd, buf, len, 0) != (ssize_t)len)
+			return 1;
+		char *m = mmap(0, len, PROT_READ, MAP_SHARED, fd, 0);
+		if (m == MAP_FAILED)
+			return 1;
+		volatile char sink = 0;
+		for (size_t o = 0; o < len; o += 4096)
+			sink += m[o];
+		(void)sink;
+		if (k & 1)
+			munmap(m, len); /* the others stay mapped over the next write */
+	}
+	close(fd);
+	unlink(p);
+	free(buf);
+	return 0;
+}
+
+/* Executing a file, rewriting it, executing it again: the cache must retire the old pages. */
+static int w_exec_rewritten(int i)
+{
+	char *p = path_of("rewritten");
+	int src = open("/bin/true", O_RDONLY);
+	if (src < 0)
+		return 1;
+	for (int k = 0; k < 3; k++) {
+		int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0755);
+		if (fd < 0)
+			return 1;
+		char b[4096];
+		ssize_t n;
+		lseek(src, 0, SEEK_SET);
+		while ((n = read(src, b, sizeof b)) > 0)
+			write(fd, b, n);
+		close(fd);
+		char *argv[] = { "x", NULL };
+		if (exec_wait(p, argv, 0))
+			return 1;
+	}
+	unlink(p);
+	return 0;
+}
+
+/* CLEANUP.md §3: a handler left by siglongjmp leaves its saved context in the kernel. */
+static sigjmp_buf jb;
+
+static void jump(int sig)
+{
+	siglongjmp(jb, sig);
+}
+
+static int w_sigjmp(int i)
+{
+	struct sigaction sa;
+	memset(&sa, 0, sizeof sa);
+	sa.sa_handler = jump;
+	sigaction(SIGUSR1, &sa, NULL);
+	sigaction(SIGSEGV, &sa, NULL);
+	for (int k = 0; k < 100; k++) {
+		if (sigsetjmp(jb, 1) == 0) {
+			if (k & 1)
+				raise(SIGUSR1);
+			else
+				*(volatile int *)0 = 1;
+		}
+	}
+	return 0;
+}
+
+static volatile int hits;
+
+static void count(int sig, siginfo_t *si, void *uc)
+{
+	hits++;
+}
+
+static int w_signals(int i)
+{
+	static char alt[32768];
+	stack_t ss = { .ss_sp = alt, .ss_size = sizeof alt };
+	sigaltstack(&ss, NULL);
+	struct sigaction sa;
+	memset(&sa, 0, sizeof sa);
+	sa.sa_sigaction = count;
+	sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+	sigaction(SIGUSR1, &sa, NULL);
+	sigaction(SIGUSR2, &sa, NULL);
+	sigaction(SIGRTMIN, &sa, NULL);
+	for (int k = 0; k < 100; k++) {
+		raise(SIGUSR1);
+		kill(getpid(), SIGUSR2);
+		sigqueue(getpid(), SIGRTMIN, (union sigval){ .sival_int = k });
+	}
+	sigset_t all, old;
+	sigfillset(&all);
+	sigprocmask(SIG_BLOCK, &all, &old);
+	for (int k = 0; k < 20; k++)
+		raise(SIGUSR1);
+	sigprocmask(SIG_SETMASK, &old, NULL);
+	return hits < 100;
+}
+
+static void *thr(void *a)
+{
+	msleep(1);
+	return a;
+}
+
+static void *thr_block(void *a)
+{
+	char c;
+	read(*(int *)a, &c, 1);
+	return 0;
+}
+
+static int w_thread(int i)
+{
+	pthread_t t[6];
+	for (int k = 0; k < 6; k++)
+		if (pthread_create(&t[k], 0, thr, 0))
+			return 1;
+	for (int k = 0; k < 6; k++)
+		pthread_join(t[k], 0);
+	pthread_attr_t at;
+	pthread_attr_init(&at);
+	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+	for (int k = 0; k < 4; k++)
+		if (pthread_create(&t[k], &at, thr, 0))
+			return 1;
+	msleep(20);
+	return 0;
+}
+
+/* The group dies while threads are still running and blocked in the kernel. */
+static int w_thread_exit_group(int i)
+{
+	int fds[2];
+	if (pipe(fds))
+		return 1;
+	pthread_t t[4];
+	for (int k = 0; k < 4; k++)
+		if (pthread_create(&t[k], 0, thr_block, &fds[0]))
+			return 1;
+	msleep(5);
+	return 0; /* _exit takes the blocked threads with it */
+}
+
+static int w_pipe(int i)
+{
+	int fds[2];
+	char b[4096];
+	memset(b, 1, sizeof b);
+	if (pipe(fds))
+		return 1;
+	write(fds[1], b, sizeof b);
+	read(fds[0], b, sizeof b);
+	int nb[2];
+	if (pipe2(nb, O_NONBLOCK))
+		return 1;
+	while (write(nb[1], b, sizeof b) > 0)
+		; /* full */
+	pid_t p = fork();
+	if (p == 0)
+		_exit(0); /* the child holds both ends too, with data unread */
+	return reap(p);
+}
+
+/* Descriptors in flight in a socket nobody reads must be freed with it. */
+static int w_scm_rights(int i)
+{
+	int types[2] = { SOCK_STREAM, SOCK_DGRAM };
+	for (int t = 0; t < 2; t++) {
+		int sv[2];
+		if (socketpair(AF_UNIX, types[t], 0, sv))
+			return 1;
+		for (int k = 0; k < 4; k++) {
+			int pp[2];
+			if (pipe(pp))
+				return 1;
+			char c = 'x', cbuf[CMSG_SPACE(2 * sizeof(int))];
+			struct iovec iov = { &c, 1 };
+			struct msghdr mh = { 0 };
+			mh.msg_iov = &iov;
+			mh.msg_iovlen = 1;
+			mh.msg_control = cbuf;
+			mh.msg_controllen = sizeof cbuf;
+			struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+			cm->cmsg_level = SOL_SOCKET;
+			cm->cmsg_type = SCM_RIGHTS;
+			cm->cmsg_len = CMSG_LEN(2 * sizeof(int));
+			memcpy(CMSG_DATA(cm), pp, 2 * sizeof(int));
+			if (sendmsg(sv[0], &mh, 0) < 0)
+				return 1;
+			close(pp[0]);
+			close(pp[1]);
+		}
+		if (t == 0) {
+			close(sv[0]); /* nothing received: the fds in flight are only the socket's */
+			close(sv[1]);
+		}
+		/* the datagram pair stays open to exit */
+	}
+	/* a socket that carries itself */
+	int s[2];
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, s))
+		return 1;
+	char c = 'x', cbuf[CMSG_SPACE(sizeof(int))];
+	struct iovec iov = { &c, 1 };
+	struct msghdr mh = { 0 };
+	mh.msg_iov = &iov;
+	mh.msg_iovlen = 1;
+	mh.msg_control = cbuf;
+	mh.msg_controllen = sizeof cbuf;
+	struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+	cm->cmsg_level = SOL_SOCKET;
+	cm->cmsg_type = SCM_RIGHTS;
+	cm->cmsg_len = CMSG_LEN(sizeof(int));
+	memcpy(CMSG_DATA(cm), &s[0], sizeof(int));
+	sendmsg(s[0], &mh, 0);
+	close(s[0]);
+	close(s[1]);
+	return 0;
+}
+
+static int w_unix(int i)
+{
+	char *p = path_of("sock");
+	struct sockaddr_un sun = { .sun_family = AF_UNIX };
+	snprintf(sun.sun_path, sizeof sun.sun_path, "%s", p);
+	int l = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (l < 0 || bind(l, (void *)&sun, sizeof sun) || listen(l, 8))
+		return 1;
+	int c[3];
+	for (int k = 0; k < 3; k++) {
+		c[k] = socket(AF_UNIX, SOCK_STREAM, 0);
+		if (connect(c[k], (void *)&sun, sizeof sun))
+			return 1;
+	}
+	int a = accept(l, 0, 0);
+	char b[16] = "hello";
+	write(c[0], b, 6);
+	read(a, b, sizeof b);
+	close(a);
+	close(c[0]); /* two connections left unaccepted in the backlog */
+	close(l);
+	unlink(p);
+	return 0;
+}
+
+static int w_tcp(int i)
+{
+	struct sockaddr_in sin = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	socklen_t sl = sizeof sin;
+	int l = socket(AF_INET, SOCK_STREAM, 0);
+	if (l < 0 || bind(l, (void *)&sin, sizeof sin) || listen(l, 8) || getsockname(l, (void *)&sin, &sl))
+		return 1;
+	char b[2000];
+	memset(b, 1, sizeof b);
+	for (int k = 0; k < 4; k++) {
+		int c = socket(AF_INET, SOCK_STREAM, 0);
+		if (connect(c, (void *)&sin, sizeof sin))
+			return 1;
+		int a = accept(l, 0, 0);
+		if (a < 0)
+			return 1;
+		write(c, b, sizeof b);
+		read(a, b, sizeof b);
+		if (k == 1) {
+			struct linger lg = { 1, 0 }; /* closes with a reset */
+			setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+		}
+		if (k & 1) {
+			close(c);
+			close(a);
+		} else {
+			close(a);
+			close(c);
+		}
+	}
+	int c = socket(AF_INET, SOCK_STREAM, 0); /* connected, never accepted */
+	if (connect(c, (void *)&sin, sizeof sin))
+		return 1;
+	int d = socket(AF_INET, SOCK_STREAM, 0); /* never connected */
+	(void)d;
+	close(l); /* with c still in the queue */
+	return 0;
+}
+
+static int w_udp(int i)
+{
+	struct sockaddr_in sin = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	socklen_t sl = sizeof sin;
+	int s = socket(AF_INET, SOCK_DGRAM, 0);
+	if (s < 0 || bind(s, (void *)&sin, sizeof sin) || getsockname(s, (void *)&sin, &sl))
+		return 1;
+	char b[512] = "x";
+	for (int k = 0; k < 10; k++)
+		sendto(s, b, sizeof b, 0, (void *)&sin, sizeof sin);
+	recv(s, b, sizeof b, 0);
+	int r = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+	if (r >= 0)
+		close(r);
+	return 0; /* datagrams left queued in s */
+}
+
+static int w_files(int i)
+{
+	char *d = path_of("files");
+	char a[160], b[160], c[160];
+	if (mkdir(d, 0700))
+		return 1;
+	snprintf(a, sizeof a, "%s/a", d);
+	snprintf(b, sizeof b, "%s/b", d);
+	snprintf(c, sizeof c, "%s/c", d);
+	char buf[8192];
+	memset(buf, 7, sizeof buf);
+	int fd = open(a, O_CREAT | O_RDWR | O_TRUNC, 0600);
+	if (fd < 0)
+		return 1;
+	for (int k = 0; k < 16; k++)
+		write(fd, buf, sizeof buf);
+	fsync(fd);
+	ftruncate(fd, 3000);
+	ftruncate(fd, 1u << 24); /* sparse */
+	pwrite(fd, buf, sizeof buf, (1u << 24) - 100);
+	close(fd);
+	rename(a, b);
+	link(b, a);
+	symlink(b, c);
+	char t[160];
+	readlink(c, t, sizeof t);
+	struct stat st;
+	stat(c, &st);
+	lstat(c, &st);
+	chmod(b, 0640);
+	int tfd = open(b, O_WRONLY);
+	if (tfd >= 0) {
+		ftruncate(tfd, 0);
+		close(tfd);
+	}
+	unlink(c);
+	unlink(a);
+	int u = open(b, O_RDWR); /* unlinked while open */
+	unlink(b);
+	write(u, buf, sizeof buf);
+	close(u);
+	return rmdir(d);
+}
+
+static int w_dirs(int i)
+{
+	char *d = path_of("dirs");
+	if (mkdir(d, 0700))
+		return 1;
+	char f[200];
+	for (int k = 0; k < 60; k++) {
+		snprintf(f, sizeof f, "%s/file-with-a-longish-name-%04d", d, k);
+		int fd = open(f, O_CREAT | O_WRONLY, 0600);
+		if (fd >= 0)
+			close(fd);
+	}
+	for (int pass = 0; pass < 3; pass++) {
+		struct stat st;
+		for (int k = 0; k < 60; k++) {
+			snprintf(f, sizeof f, "%s/file-with-a-longish-name-%04d", d, k);
+			stat(f, &st);
+		}
+		snprintf(f, sizeof f, "%s/does-not-exist-%d", d, pass); /* a negative lookup */
+		stat(f, &st);
+	}
+	DIR *dp = opendir(d);
+	if (dp) {
+		while (readdir(dp))
+			;
+		rewinddir(dp);
+		readdir(dp);
+		closedir(dp);
+	}
+	for (int k = 0; k < 60; k++) {
+		snprintf(f, sizeof f, "%s/file-with-a-longish-name-%04d", d, k);
+		unlink(f);
+	}
+	return rmdir(d);
+}
+
+static int w_sysv(int i)
+{
+	int id = shmget(IPC_PRIVATE, 1u << 20, IPC_CREAT | 0600);
+	if (id < 0)
+		return 1;
+	char *m = shmat(id, 0, 0);
+	if (m == (void *)-1)
+		return 1;
+	memset(m, 1, 1u << 20);
+	shmdt(m);
+	m = shmat(id, 0, 0);
+	shmctl(id, IPC_RMID, 0);
+	memset(m, 2, 1u << 18); /* removed while attached: freed at exit */
+	int q = msgget(IPC_PRIVATE, IPC_CREAT | 0600);
+	if (q < 0)
+		return 1;
+	struct { long t; char d[64]; } msg = { 1, "hello" };
+	for (int k = 0; k < 10; k++)
+		msgsnd(q, &msg, sizeof msg.d, IPC_NOWAIT);
+	msgrcv(q, &msg, sizeof msg.d, 0, IPC_NOWAIT);
+	msgctl(q, IPC_RMID, 0);
+	int s = semget(IPC_PRIVATE, 4, IPC_CREAT | 0600);
+	if (s < 0)
+		return 1;
+	struct sembuf op = { 0, 1, 0 };
+	semop(s, &op, 1);
+	semctl(s, 0, IPC_RMID);
+	return 0;
+}
+
+/* A workload's own failure, with the reason. */
+#define FAILED(what) \
+	do { \
+		fprintf(stderr, "leak-smoke: %s: %s\n", what, strerror(errno)); \
+		return 1; \
+	} while (0)
+
+static int w_posix_ipc(int i)
+{
+	struct mq_attr at = { .mq_maxmsg = 8, .mq_msgsize = 64 };
+	mqd_t q = mq_open("/leakq", O_CREAT | O_RDWR, 0600, &at);
+	if (q == (mqd_t)-1)
+		FAILED("mq_open");
+	for (int k = 0; k < 8; k++)
+		mq_send(q, "hello", 6, k);
+	mq_close(q);
+	mq_unlink("/leakq");
+	/* sem_open needs /dev/shm (a tmpfs from /etc/fstab), which this test's kernel doesn't mount */
+	return 0;
+}
+
+static int w_pty(int i)
+{
+	for (int k = 0; k < 3; k++) {
+		int m = posix_openpt(O_RDWR | O_NOCTTY);
+		if (m < 0)
+			return 1;
+		grantpt(m);
+		unlockpt(m);
+		char *sn = ptsname(m);
+		int s = sn ? open(sn, O_RDWR | O_NOCTTY) : -1;
+		if (s < 0)
+			return 1;
+		write(m, "echo\n", 5);
+		write(s, "out\n", 4);
+		if (k < 2) {
+			close(s);
+			close(m);
+		} /* the last pair stays open to exit */
+	}
+	return 0;
+}
+
+/* A child that dies by a signal, with and without a core file. */
+static int w_crash(int i)
+{
+	for (int k = 0; k < 4; k++) {
+		pid_t p = fork();
+		if (p == 0) {
+			struct rlimit rl = { 0, 0 };
+			if (k & 1) {
+				rl.rlim_cur = rl.rlim_max = 1u << 24;
+				chdir(dir);
+			}
+			setrlimit(RLIMIT_CORE, &rl);
+			signal(SIGSEGV, SIG_DFL);
+			if (k & 2)
+				abort();
+			*(volatile int *)8 = 1;
+			_exit(0);
+		}
+		int st;
+		waitpid(p, &st, 0);
+		if (!WIFSIGNALED(st))
+			return 1;
+		char core[200];
+		snprintf(core, sizeof core, "%s/core", dir);
+		unlink(core);
+		snprintf(core, sizeof core, "%s/leak-smoke.core", dir);
+		unlink(core);
+		snprintf(core, sizeof core, "%s/core.%d", dir, (int)p);
+		unlink(core);
+		snprintf(core, sizeof core, "%s/leak-smoke.%d.core", dir, (int)p);
+		unlink(core);
+	}
+	return 0;
+}
+
+/* SIGKILL in every state a process can be blocked in the kernel. */
+static int w_kill_blocked(int i)
+{
+	for (int kind = 0; kind < 8; kind++) {
+		int pp[2], go[2];
+		if (pipe(pp) || pipe(go))
+			return 1;
+		pid_t p = fork();
+		if (p < 0)
+			return 1;
+		if (p == 0) {
+			setpgid(0, 0); /* so the grandchild of kind 6 goes with it */
+			close(go[0]);
+			char c = 1;
+			write(go[1], &c, 1); /* about to block */
+			switch (kind) {
+			case 0: read(pp[0], &c, 1); break;
+			case 1: pause(); break;
+			case 2: {
+				sigset_t m;
+				sigemptyset(&m);
+				sigsuspend(&m);
+				break;
+			}
+			case 3: {
+				struct pollfd pf = { pp[0], POLLIN, 0 };
+				poll(&pf, 1, -1);
+				break;
+			}
+			case 4: sleep(100); break;
+			case 5: {
+				fd_set r;
+				FD_ZERO(&r);
+				FD_SET(pp[0], &r);
+				select(pp[0] + 1, &r, 0, 0, 0);
+				break;
+			}
+			case 6: {
+				pid_t g = fork();
+				if (g == 0) {
+					pause();
+					_exit(0);
+				}
+				waitpid(g, 0, 0);
+				break;
+			}
+			case 7: {
+				int l = socket(AF_UNIX, SOCK_STREAM, 0);
+				struct sockaddr_un sun = { .sun_family = AF_UNIX };
+				snprintf(sun.sun_path, sizeof sun.sun_path, "%s/kb.%d", dir, (int)getpid());
+				bind(l, (void *)&sun, sizeof sun);
+				listen(l, 1);
+				accept(l, 0, 0);
+				break;
+			}
+			}
+			_exit(0);
+		}
+		char c;
+		read(go[0], &c, 1);
+		msleep(10);
+		setpgid(p, p);
+		kill(-p, SIGKILL);
+		int st;
+		waitpid(p, &st, 0);
+		close(pp[0]);
+		close(pp[1]);
+		close(go[0]);
+		close(go[1]);
+		char sp[200];
+		snprintf(sp, sizeof sp, "%s/kb.%d", dir, (int)p);
+		unlink(sp);
+	}
+	return 0;
+}
+
+static int w_orphan(int i)
+{
+	for (int k = 0; k < 3; k++) {
+		pid_t p = fork();
+		if (p == 0) {
+			pid_t g = fork();
+			if (g == 0) {
+				msleep(30);
+				_exit(0);
+			}
+			_exit(0); /* the grandchild is reparented, and reaped by pid 1 */
+		}
+		if (reap(p))
+			return 1;
+	}
+	msleep(100);
+	return 0;
+}
+
+static void tick(int s)
+{
+	hits++;
+}
+
+static int w_timers(int i)
+{
+	struct sigaction sa;
+	memset(&sa, 0, sizeof sa);
+	sa.sa_handler = tick;
+	sigaction(SIGALRM, &sa, NULL);
+	sigaction(SIGUSR1, &sa, NULL);
+	struct itimerval it = { { 0, 2000 }, { 0, 2000 } };
+	setitimer(ITIMER_REAL, &it, NULL);
+	msleep(30);
+	timer_t t1, t2;
+	struct sigevent ev = { 0 };
+	ev.sigev_notify = SIGEV_SIGNAL;
+	ev.sigev_signo = SIGUSR1;
+	if (timer_create(CLOCK_MONOTONIC, &ev, &t1) || timer_create(CLOCK_REALTIME, &ev, &t2))
+		return 1;
+	struct itimerspec its = { { 0, 3000000 }, { 0, 3000000 } };
+	timer_settime(t1, 0, &its, 0);
+	timer_settime(t2, 0, &its, 0);
+	msleep(20);
+	timer_delete(t1); /* t2 stays armed at exit */
+	return 0;
+}
+
+static int w_fd_hog(int i)
+{
+	int last = -1;
+	for (int k = 0; k < 200; k++) {
+		int fd = open("/dev/null", O_RDWR | (k & 1 ? O_CLOEXEC : 0));
+		if (fd < 0)
+			return 1;
+		last = fd;
+	}
+	dup2(last, 500);
+	fcntl(last, F_DUPFD, 600);
+	char *argv[] = { "true", NULL };
+	return exec_wait("/bin/true", argv, 0); /* the descriptors are inherited, then closed */
+}
+
+static void alarm_nop(int s)
+{
+}
+
+static int w_blocking(int i)
+{
+	struct sigaction sa;
+	memset(&sa, 0, sizeof sa);
+	sa.sa_handler = alarm_nop;
+	sigaction(SIGALRM, &sa, NULL);
+	struct itimerval it = { { 0, 3000 }, { 0, 3000 } };
+	setitimer(ITIMER_REAL, &it, NULL);
+	int pp[2];
+	if (pipe(pp))
+		return 1;
+	for (int k = 0; k < 20; k++) {
+		char c;
+		struct pollfd pf = { pp[0], POLLIN, 0 };
+		poll(&pf, 1, 20);
+		fd_set r;
+		FD_ZERO(&r);
+		FD_SET(pp[0], &r);
+		struct timeval tv = { 0, 20000 };
+		select(pp[0] + 1, &r, 0, 0, &tv);
+		msleep(5);
+		fcntl(pp[0], F_SETFL, O_NONBLOCK);
+		read(pp[0], &c, 1);
+		fcntl(pp[0], F_SETFL, 0);
+	}
+	return 0;
+}
+
+static int w_proc(int i)
+{
+	char buf[65536];
+	const char *files[] = { "/proc/self/stat", "/proc/self/status", "/proc/self/maps",
+		"/proc/self/map", "/proc/meminfo", "/proc/self/cmdline", "/proc/self/environ", NULL };
+	for (int k = 0; files[k]; k++) {
+		int fd = open(files[k], O_RDONLY);
+		if (fd >= 0) {
+			while (read(fd, buf, sizeof buf) > 0)
+				;
+			close(fd);
+		}
+	}
+	pid_t p = fork();
+	if (p == 0) {
+		msleep(50);
+		_exit(0);
+	}
+	snprintf(buf, sizeof buf, "/proc/%d/stat", (int)p);
+	int fd = open(buf, O_RDONLY); /* held open across the process's exit and reaping */
+	char c[256];
+	if (fd >= 0)
+		read(fd, c, sizeof c);
+	if (reap(p))
+		return 1;
+	if (fd >= 0)
+		read(fd, c, sizeof c);
+	size_t len = sizeof buf;
+	sysctlbyname("kern.msgbuf", buf, &len, 0, 0);
+	len = sizeof buf;
+	sysctlbyname("vm.pagecache.list", buf, &len, 0, 0);
+	len = sizeof buf;
+	sysctlbyname("debug.syscall.stats", buf, &len, 0, 0);
+	return 0;
+}
+
+static int deep(int n)
+{
+	volatile char pad[4096];
+	pad[0] = (char)n;
+	return n ? deep(n - 1) + pad[0] : 0;
+}
+
+static int w_stack(int i)
+{
+	deep(700); /* ~3 MiB of stack, grown on demand */
+	return 0;
+}
+
+/* musl's sbrk and brk refuse to move the break, so the system call itself. */
+static long kbrk(unsigned long addr)
+{
+	return syscall(SYS_brk, addr);
+}
+
+static int w_brk(int i)
+{
+	long cur = kbrk(0);
+	if (cur < 0)
+		FAILED("brk(0)");
+	if (kbrk(cur + (256 << 10)) != cur + (256 << 10))
+		FAILED("brk up");
+	memset((char *)cur, 1, 256 << 10);
+	if (kbrk(cur + (128 << 10)) != cur + (128 << 10))
+		FAILED("brk down");
+	if (kbrk(cur + (640 << 10)) != cur + (640 << 10))
+		FAILED("brk up again");
+	memset((char *)cur, 1, 640 << 10);
+	return 0; /* the break is left raised for exit */
+}
+
+static int w_wait_stop(int i)
+{
+	pid_t p = fork();
+	if (p == 0) {
+		for (;;)
+			pause();
+	}
+	int st;
+	kill(p, SIGSTOP);
+	waitpid(p, &st, WUNTRACED);
+	kill(p, SIGCONT);
+	waitpid(p, &st, WCONTINUED | WNOHANG);
+	kill(p, SIGTERM);
+	waitpid(p, &st, 0);
+	return !WIFSIGNALED(st);
+}
+
+static int w_locks(int i)
+{
+	char *p = path_of("locks");
+	int fd = open(p, O_CREAT | O_RDWR | O_TRUNC, 0600);
+	if (fd < 0)
+		return 1;
+	struct flock fl = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 0, .l_len = 100 };
+	fcntl(fd, F_SETLK, &fl);
+	fl.l_start = 200;
+	fcntl(fd, F_SETLK, &fl);
+	flock(fd, LOCK_EX);
+	pid_t w = fork();
+	if (w == 0) {
+		int f2 = open(p, O_RDWR);
+		flock(f2, LOCK_EX); /* waits for the parent */
+		_exit(0);
+	}
+	msleep(10);
+	kill(w, SIGKILL); /* a waiter killed on the lock */
+	waitpid(w, 0, 0);
+	unlink(p); /* the locks go with the process; the file is already gone */
+	return 0;
+}
+
+static int w_dev(int i)
+{
+	const char *devs[] = { "/dev/null", "/dev/zero", "/dev/urandom", "/dev/random", "/dev/tty",
+		"/dev/console", NULL };
+	char b[256];
+	for (int k = 0; devs[k]; k++) {
+		int fd = open(devs[k], O_RDWR | O_NONBLOCK | O_NOCTTY);
+		if (fd < 0)
+			continue;
+		if (k < 4) {
+			read(fd, b, sizeof b);
+			if (k == 0)
+				write(fd, b, sizeof b);
+		}
+		close(fd);
+	}
+	getrandom(b, sizeof b, 0);
+	return 0;
+}
+
+struct work {
+	const char *name;
+	work_fn fn;
+	int iters;
+};
+
+static const struct work works[] = {
+	{ "fork", w_fork, 30 },
+	{ "forkcow", w_forkcow, 20 },
+	{ "exec-static", w_exec_static, 20 },
+	{ "exec-dynamic", w_exec_dynamic, 15 },
+	{ "exec-fail", w_exec_fail, 20 },
+	{ "exec-rewritten", w_exec_rewritten, 10 },
+	{ "vfork", w_vfork, 20 },
+	{ "mmap-anon", w_mmap_anon, 20 },
+	{ "mmap-shared-anon", w_mmap_shared_anon, 20 },
+	{ "mmap-file-shared", w_mmap_file_shared, 20 },
+	{ "mmap-file-unmapped", w_mmap_file_shared_unmapped, 20 },
+	{ "mmap-file-private", w_mmap_file_private, 20 },
+	{ "pagecache", w_pagecache, 15 },
+	{ "sigjmp", w_sigjmp, 20 },
+	{ "signals", w_signals, 20 },
+	{ "thread", w_thread, 15 },
+	{ "thread-exit-group", w_thread_exit_group, 15 },
+	{ "pipe", w_pipe, 20 },
+	{ "scm-rights", w_scm_rights, 20 },
+	{ "unix", w_unix, 20 },
+	{ "tcp", w_tcp, 10 },
+	{ "udp", w_udp, 20 },
+	{ "files", w_files, 15 },
+	{ "dirs", w_dirs, 10 },
+	{ "sysv", w_sysv, 20 },
+	{ "posix-ipc", w_posix_ipc, 20 },
+	{ "pty", w_pty, 15 },
+	{ "crash", w_crash, 8 },
+	{ "kill-blocked", w_kill_blocked, 6 },
+	{ "orphan", w_orphan, 8 },
+	{ "timers", w_timers, 15 },
+	{ "fd-hog", w_fd_hog, 15 },
+	{ "blocking", w_blocking, 10 },
+	{ "proc", w_proc, 15 },
+	{ "stack", w_stack, 15 },
+	{ "brk", w_brk, 15 },
+	{ "wait-stop", w_wait_stop, 15 },
+	{ "locks", w_locks, 15 },
+	{ "dev", w_dev, 20 },
+};
+
+/* ---- the verdict -------------------------------------------------------------------------- */
+
+static long d(unsigned long after, unsigned long before)
+{
+	return (long)after - (long)before;
+}
+
+static int check(const struct work *w)
+{
+	int iters = w->iters;
+	const char *e = getenv("LEAK_ITERS");
+	if (e && atoi(e) > 0)
+		iters = atoi(e);
+	for (int k = 0; k < 3; k++)
+		if (run_child(w->fn, k)) {
+			printf("leak-smoke: FAIL: %s: the workload failed (warm-up run %d)\n", w->name, k);
+			return 2;
+		}
+	struct snap a, b;
+	settle(&a);
+	for (int k = 0; k < iters; k++)
+		if (run_child(w->fn, 3 + k)) {
+			printf("leak-smoke: FAIL: %s: the workload failed (run %d)\n", w->name, k);
+			return 2;
+		}
+	settle(&b);
+
+	long heap = d(b.heap, a.heap), frames = -d(b.frames_free, a.frames_free);
+	long vnodes = d(b.vnodes, a.vnodes), files = d(b.files, a.files);
+	long procs = d(b.procs, a.procs), threads = d(b.threads, a.threads);
+	int leak = heap > 0 || frames > 0 || vnodes > 0 || files > 0 || procs > 0 || threads > 0;
+	printf("leak-smoke: %s: %s (%d runs): heap %+ld B, frames %+ld, vnodes %+ld, files %+ld, "
+	       "procs %+ld, threads %+ld; cache %+ld pages, bufs %+ld B\n",
+	       leak ? "LEAK" : "ok", w->name, iters, heap, frames, vnodes, files, procs, threads,
+	       d(b.cache_pages, a.cache_pages), d(b.bufspace, a.bufspace));
+	if (leak && iters > 0)
+		printf("leak-smoke:   per run: heap %+ld B, frames %+.2f\n", heap / iters,
+		       (double)frames / iters);
+	return leak;
+}
+
+int main(int argc, char **argv)
+{
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	mkdir(dir, 0700);
+	if (argc == 2 && strcmp(argv[1], "list") == 0) {
+		for (size_t k = 0; k < sizeof works / sizeof works[0]; k++)
+			printf("%s\n", works[k].name);
+		return 0;
+	}
+	if (argc == 2 && strcmp(argv[1], "snap") == 0) {
+		struct snap s;
+		snap(&s);
+		printf("heap %lu free %lu wired %lu vnodes %lu files %lu procs %lu threads %lu\n", s.heap,
+		       s.frames_free, s.frames_wired, s.vnodes, s.files, s.procs, s.threads);
+		return 0;
+	}
+	if (argc != 2) {
+		fprintf(stderr, "usage: leak-smoke list | snap | workload\n");
+		return 2;
+	}
+	for (size_t k = 0; k < sizeof works / sizeof works[0]; k++)
+		if (strcmp(argv[1], works[k].name) == 0)
+			return check(&works[k]);
+	fprintf(stderr, "leak-smoke: no workload %s\n", argv[1]);
+	return 2;
+}
