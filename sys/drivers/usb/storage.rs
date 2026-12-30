@@ -350,7 +350,9 @@ fn parse_bot_config(bytes: &[u8]) -> Option<BotConfig> {
                 let addr = bytes[i + 2];
                 let attrs = bytes[i + 3];
                 let max_packet = u16::from_le_bytes([bytes[i + 4], bytes[i + 5]]) & 0x7FF;
-                if attrs & 0x3 == 2 {
+                // Endpoint 0 is the control endpoint, whose context the slot already uses: a
+                // device naming it as a bulk endpoint would have us overwrite it.
+                if attrs & 0x3 == 2 && addr & 0x0F != 0 {
                     if addr & 0x80 != 0 {
                         in_ep = addr;
                         in_mp = max_packet;

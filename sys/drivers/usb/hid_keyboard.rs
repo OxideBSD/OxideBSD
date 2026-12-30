@@ -348,14 +348,16 @@ fn parse_hid_keyboard_config(bytes: &[u8]) -> Option<HidKeyboardConfig> {
             DESC_ENDPOINT if len >= 7 && is_boot_keyboard => {
                 let endpoint_address = bytes[offset + 2];
                 let attributes = bytes[offset + 3];
+                // Not endpoint 0: that is the control endpoint, whose context is already in use.
                 if attributes & EP_ATTR_TYPE_MASK == EP_ATTR_TYPE_INTERRUPT
                     && endpoint_address & EP_ADDR_DIR_IN != 0
+                    && endpoint_address & 0x0F != 0
                 {
                     return Some(HidKeyboardConfig {
                         config_value,
                         interface_number: current_interface?,
                         endpoint_address,
-                        max_packet_size: u16::from_le_bytes([bytes[offset + 4], bytes[offset + 5]]),
+                        max_packet_size: u16::from_le_bytes([bytes[offset + 4], bytes[offset + 5]]) & 0x7FF,
                         b_interval: bytes[offset + 6],
                     });
                 }

@@ -53,6 +53,9 @@ pub const ASC_NO_MEDIUM: u8 = 0x3A;
 pub const TYPE_DISK: u8 = 0x00;
 pub const TYPE_CDROM: u8 = 0x05;
 
+/// The most blocks `capacity` believes a unit has.
+const MAX_BLOCKS: u64 = 1 << 48;
+
 /// How long `capacity` waits for a unit whose medium is "becoming ready".
 const READY_MS: u64 = 8_000;
 
@@ -114,7 +117,13 @@ pub fn capacity(t: &dyn Transport) -> (Option<(u64, u32)>, bool) {
             _ => return (None, changed),
         }
     }
-    (Some((last + 1, size)), changed)
+    // A unit's word for its size isn't trusted: `last + 1` and the byte counts later computed from
+    // it (blocks * 4096) must not overflow, so a medium claiming more than 2^48 blocks (1 EiB of
+    // 4 KiB ones) is no medium at all.
+    match last.checked_add(1) {
+        Some(blocks) if blocks <= MAX_BLOCKS => (Some((blocks, size)), changed),
+        _ => (None, changed),
+    }
 }
 
 /// The `READ`/`WRITE` command for `count` blocks at `lba`: the 10-byte form where it reaches, else
