@@ -887,6 +887,10 @@ fn timer_interrupt_handler(frame: &mut TrapFrame) {
         let should_redirect = {
             let mut table = crate::process::table().lock();
             table.get_mut(&pid).is_some_and(|p| {
+                // A handler left by `siglongjmp` would keep `signal_stack` non-empty for good.
+                if p.pending_signals & !p.blocked_signals != 0 {
+                    crate::process::prune_stale_signal_frames(p, frame.rsp);
+                }
                 let deliverable = (p.pending_signals & !p.blocked_signals != 0 && p.signal_stack.is_empty())
                     || p.doomed.is_some();
                 if deliverable && p.preempted_resume.is_none() {

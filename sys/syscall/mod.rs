@@ -371,6 +371,11 @@ pub(crate) struct SyscallFrame {
 /// that slept reading its program from the disk redirected another process's frame to the new
 /// program's entry point (RAM_FLOOR.md B5: ninja jumping into clang's code).
 impl SyscallFrame {
+    /// The user stack pointer the frame will resume with.
+    pub(crate) fn user_rsp(&self) -> u64 {
+        self.user_rsp
+    }
+
     /// The user registers as the frame holds them, in `struct user_regs_struct`'s order (a core's
     /// `NT_PRSTATUS`): `rcx` and `r11` are what `SYSCALL` left there, the return `rip` and `rflags`.
     pub(crate) fn user_regs(&self) -> crate::kern::kern_core::UserRegs {
@@ -884,6 +889,10 @@ fn deliver_pending_signal(frame: &mut SyscallFrame, chained: bool) {
     if let Some(code) = crate::process::doom::pending(pid) {
         crate::process::doom::die(pid, code);
     }
+    // Forget the handlers this thread left without `sigreturn` (`siglongjmp`): see
+    // `prune_stale_signal_frames`. `frame.user_rsp` is where the thread really is here (the fault
+    // pump above already put the interrupted `rsp` back).
+    crate::process::prune_stale_signal_frames_of(pid, frame.user_rsp);
     let sigsuspend_restore = crate::process::take_sigsuspend_restore_mask(pid);
     let Some(delivery) = crate::process::take_deliverable_signal(pid, chained) else {
         // Every pending-but-unblocked bit that woke sigsuspend turned out to be SIG_IGN/default-

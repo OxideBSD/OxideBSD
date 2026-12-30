@@ -482,6 +482,43 @@ static int w_sigjmp(int i)
 	return 0;
 }
 
+/* A handler left by siglongjmp must not stop later signals reaching a thread that makes no system
+ * calls: the timer has to deliver SIGALRM to this spinning loop. */
+static volatile int alarmed;
+
+static void on_alarm(int sig)
+{
+	alarmed = 1;
+}
+
+static int w_sigjmp_spin(int i)
+{
+	static char alt[32768];
+	stack_t ss = { .ss_sp = alt, .ss_size = sizeof alt }, cur;
+	sigaltstack(&ss, NULL);
+	struct sigaction sa;
+	memset(&sa, 0, sizeof sa);
+	sa.sa_handler = jump;
+	sa.sa_flags = SA_ONSTACK;
+	sigaction(SIGUSR1, &sa, NULL);
+	sa.sa_handler = on_alarm;
+	sa.sa_flags = 0;
+	sigaction(SIGALRM, &sa, NULL);
+	alarmed = 0;
+	if (sigsetjmp(jb, 1) == 0)
+		raise(SIGUSR1);
+	/* Left the handler on the alternate stack: it is no longer in use (the first system call
+	 * after the jump notices). */
+	getpid();
+	if (sigaltstack(NULL, &cur) != 0 || (cur.ss_flags & SS_ONSTACK))
+		return 1;
+	struct itimerval it = { { 0, 0 }, { 0, 30000 } };
+	setitimer(ITIMER_REAL, &it, NULL);
+	for (volatile long n = 0; n < 400000000L && !alarmed; n++)
+		;
+	return !alarmed;
+}
+
 static volatile int hits;
 
 static void count(int sig, siginfo_t *si, void *uc)
@@ -1911,6 +1948,7 @@ static const struct work works[] = {
 	{ "mmap-file-private", w_mmap_file_private, 20 },
 	{ "pagecache", w_pagecache, 15 },
 	{ "sigjmp", w_sigjmp, 20 },
+	{ "sigjmp-spin", w_sigjmp_spin, 6 },
 	{ "signals", w_signals, 20 },
 	{ "thread", w_thread, 15 },
 	{ "thread-exit-group", w_thread_exit_group, 15 },

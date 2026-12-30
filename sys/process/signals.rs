@@ -1405,6 +1405,42 @@ pub(crate) fn take_signal_saved_frame(pid: Pid) -> Option<(SyscallFrame, u64)> {
     Some((entry.saved, entry.ucontext_addr))
 }
 
+/// Drops the entries of handlers the thread has left without `sigreturn` (`siglongjmp`, or a
+/// handler that rewrote its own `ucontext`), given the thread's current user `rsp`. A handler runs
+/// strictly below the `rsp` it interrupted, or inside the alternate stack when it went there, so a
+/// top entry whose region `rsp` is outside of is stale. Only the top is looked at: while it is
+/// live, whatever lies under it is waited on by its own handler's `sigreturn`, which prunes again
+/// with the `rsp` it resumes at. The signal mask is left alone: `siglongjmp(.., 1)` restores it
+/// itself, plain `longjmp` keeps the handler's, as on other Unixes.
+///
+/// Without this a stale entry kept `signal_stack` non-empty for good: the timer never delivered a
+/// signal to a thread making no system calls, and `on_altstack` stayed set, so later `SA_ONSTACK`
+/// handlers ran on the thread's own stack.
+pub(crate) fn prune_stale_signal_frames(proc: &mut Process, rsp: u64) {
+    while let Some(top) = proc.signal_stack.last() {
+        let alt = &proc.altstack;
+        let live = if top.used_altstack {
+            rsp > alt.sp && rsp <= alt.sp.wrapping_add(alt.size)
+        } else {
+            rsp < top.saved.user_rsp()
+        };
+        if live {
+            break;
+        }
+        if top.used_altstack {
+            proc.on_altstack = false;
+        }
+        proc.signal_stack.pop();
+    }
+}
+
+/// `prune_stale_signal_frames` for a caller that doesn't hold the table.
+pub(crate) fn prune_stale_signal_frames_of(pid: Pid, rsp: u64) {
+    if let Some(proc) = PROCESS_TABLE.lock().get_mut(&pid) {
+        prune_stale_signal_frames(proc, rsp);
+    }
+}
+
 /// Real `SA_ONSTACK` eligibility check (`sigaltstack/1-1.c`/`6-1.c`/`7-1.c`) -- called by
 /// `deliver_pending_signal` right before `stash_signal_context`, so the decision (and the
 /// `on_altstack` flip) happens exactly once per delivery, before that delivery's own stack pointer
