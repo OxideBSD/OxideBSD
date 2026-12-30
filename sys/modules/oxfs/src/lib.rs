@@ -151,6 +151,16 @@ const NO_OWNER: u32 = u32::MAX;
 /// Zeros for a hole to read (`read_inode_with`).
 static ZEROS: [u8; BLOCK_SIZE] = [0; BLOCK_SIZE];
 
+/// Block pointers found past the device's data area (a damaged or hostile image), each replaced by
+/// `NO_BLOCK` as it is read (`Fs::sane`). Logged only the first few times; `mount_from_disk`
+/// compares it before and after reading the metadata, as it does `buf::failed_reads`.
+static BAD_POINTERS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+const BAD_POINTERS_LOGGED: u32 = 8;
+
+fn bad_pointers() -> u32 {
+    BAD_POINTERS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// The longest a file can be: what its direct, indirect and double-indirect blocks address.
 const MAX_FILE_BYTES: u64 = ((DIRECT_BLOCKS + PTRS_PER_INDIRECT + PTRS_PER_DOUBLE_INDIRECT) * BLOCK_SIZE) as u64;
 
@@ -185,9 +195,36 @@ impl Fs {
         self.data_block_offset = BITMAP_START + bitmap;
     }
 
+    /// `b` if it is `NO_BLOCK` or a block of the data area, else `NO_BLOCK`: a block pointer read
+    /// from the disk is not trusted. A pointer past the area would otherwise be read, written and
+    /// freed (`set_block_used` indexing past the bitmap panics, and oxfs's panic reboots).
+    fn sane(&self, b: u32) -> u32 {
+        if b == NO_BLOCK || b < self.data_blocks {
+            return b;
+        }
+        if BAD_POINTERS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < BAD_POINTERS_LOGGED {
+            log("[oxfs] a block pointer is past the data area (damaged): ignored\n");
+        }
+        NO_BLOCK
+    }
+
+    /// `inode` with every block pointer made `sane`.
+    fn sane_inode(&self, mut inode: Inode) -> Inode {
+        for b in inode.direct.iter_mut() {
+            *b = self.sane(*b);
+        }
+        inode.indirect = self.sane(inode.indirect);
+        inode.double_indirect = self.sane(inode.double_indirect);
+        inode
+    }
+
     /// Runs `f` on block `n` in place, for reads that don't want `read_block`'s 4 KiB copy (index
     /// blocks, inode records). `f` must not touch another block: a disk block is lent from the cache.
+    /// A block outside the data area reads as zeros, never from the device.
     fn with_block<R>(&self, n: u32, f: impl FnOnce(&[u8; BLOCK_SIZE]) -> R) -> R {
+        if n >= self.data_blocks {
+            return f(&ZEROS);
+        }
         buf::with(self.dev, self.data_block_offset + n, f)
     }
 
@@ -215,6 +252,9 @@ impl Fs {
     /// Stores block `n`. Inside `delayed`, it's that file's data: left dirty in the cache.
     /// Otherwise it reaches the disk before the system call returns.
     fn write_block(&self, n: u32, data: &[u8; BLOCK_SIZE]) {
+        if n >= self.data_blocks {
+            return;
+        }
         let at = self.data_block_offset + n;
         match self.delay_owner() {
             Some(owner) => buf::store(self.dev, at, data, buf::Kind::Data(owner)),
@@ -225,6 +265,9 @@ impl Fs {
     /// `write_block` for an index (indirect) block: delayed as that file's index block, so it can't
     /// reach the disk before the data blocks it points at.
     fn write_index_block(&self, n: u32, data: &[u8; BLOCK_SIZE]) {
+        if n >= self.data_blocks {
+            return;
+        }
         let at = self.data_block_offset + n;
         match self.delay_owner() {
             Some(owner) => buf::store(self.dev, at, data, buf::Kind::Index(owner)),
@@ -259,7 +302,9 @@ impl Fs {
     /// Inode `n`, or a free one if `n` is past its table.
     fn read_inode(&self, n: u32) -> Inode {
         match self.inode_location(n) {
-            Some((block, off)) => self.with_block(block, |b| unpack_inode(&b[off..off + INODE_STRIDE])),
+            Some((block, off)) => {
+                self.sane_inode(self.with_block(block, |b| unpack_inode(&b[off..off + INODE_STRIDE])))
+            }
             None => Inode::FREE,
         }
     }
@@ -342,6 +387,9 @@ impl Fs {
 
     /// Returns block `n` to the pool; the allocation cursor steps back so it's reused.
     fn free_block(&mut self, n: u32) {
+        if n >= self.data_blocks {
+            return;
+        }
         buf::discard(self.dev, self.data_block_offset + n);
         self.set_block_used(n, false);
         if n < self.next_free_block {
@@ -433,8 +481,11 @@ impl Fs {
 
     /// Clears slot `slot` of index block `ib` and returns the block number it held.
     fn clear_index_ptr(&mut self, ib: u32, slot: usize) -> u32 {
+        if ib >= self.data_blocks {
+            return NO_BLOCK;
+        }
         let mut data = self.read_block(ib);
-        let b = u32::from_le_bytes(data[slot * 4..slot * 4 + 4].try_into().unwrap());
+        let b = self.sane(u32::from_le_bytes(data[slot * 4..slot * 4 + 4].try_into().unwrap()));
         data[slot * 4..slot * 4 + 4].copy_from_slice(&NO_BLOCK.to_le_bytes());
         self.write_block(ib, &data);
         b
@@ -541,7 +592,11 @@ impl Fs {
     /// endian), at every indirection tier.
     fn read_index_ptr(&self, ib_num: u32, slot: usize) -> u32 {
         let off = slot * 4;
-        self.with_block(ib_num, |ib| u32::from_le_bytes([ib[off], ib[off + 1], ib[off + 2], ib[off + 3]]))
+        if ib_num >= self.data_blocks {
+            return NO_BLOCK;
+        }
+        let b = self.with_block(ib_num, |ib| u32::from_le_bytes([ib[off], ib[off + 1], ib[off + 2], ib[off + 3]]));
+        self.sane(b)
     }
 
     /// Reads the block number backing `inode`'s logical block `index` -- direct, then (past
@@ -614,7 +669,8 @@ impl Fs {
             }
             let mut outer = self.read_block(inode.double_indirect);
             let outer_off = outer_slot * 4;
-            let mut inner_block = u32::from_le_bytes(outer[outer_off..outer_off + 4].try_into().unwrap());
+            let mut inner_block =
+                self.sane(u32::from_le_bytes(outer[outer_off..outer_off + 4].try_into().unwrap()));
             if inner_block == NO_BLOCK {
                 inner_block = self.alloc_indirect_block()?;
                 outer[outer_off..outer_off + 4].copy_from_slice(&inner_block.to_le_bytes());
@@ -630,7 +686,7 @@ impl Fs {
     fn ensure_index_slot(&mut self, ib_num: u32, slot: usize) -> Option<u32> {
         let mut ib = self.read_block(ib_num);
         let off = slot * 4;
-        let existing = u32::from_le_bytes(ib[off..off + 4].try_into().unwrap());
+        let existing = self.sane(u32::from_le_bytes(ib[off..off + 4].try_into().unwrap()));
         if existing != NO_BLOCK {
             return Some(existing);
         }
@@ -744,6 +800,9 @@ impl Fs {
 
     /// Frees the data blocks index block `ib` points to from slot `from` on, and clears those slots.
     fn clear_index_tail(&mut self, ib: u32, from: usize) {
+        if ib >= self.data_blocks {
+            return;
+        }
         let mut block = self.read_block(ib);
         for slot in from..PTRS_PER_INDIRECT {
             let off = slot * 4;
@@ -758,6 +817,9 @@ impl Fs {
 
     /// Sets slot `slot` of index block `ib` to `NO_BLOCK` (its target already freed).
     fn clear_index_tail_slot(&mut self, ib: u32, slot: usize) {
+        if ib >= self.data_blocks {
+            return;
+        }
         let mut block = self.read_block(ib);
         block[slot * 4..slot * 4 + 4].copy_from_slice(&NO_BLOCK.to_le_bytes());
         self.write_index_block(ib, &block);
@@ -1263,6 +1325,7 @@ impl Fs {
             return false;
         }
         let failed_before = buf::failed_reads();
+        let bad_before = bad_pointers();
         self.set_layout(data_blocks, bitmap);
         self.free_counts.clear();
         if self.free_counts.try_reserve_exact(bitmap as usize).is_err() {
@@ -1287,12 +1350,20 @@ impl Fs {
         }
 
         let count = sb.inode_count;
-        self.inodes = InodeTable { file: sb.inode_file, count, free: 0, hint: 0 };
+        // The inode file holds exactly `count` slots, and a real one has a block for each 32: a
+        // count past that would have the loop below read billions of slots.
+        if count as u64 * INODE_STRIDE as u64 != sb.inode_file.size
+            || count as u64 > data_blocks as u64 * INODES_PER_BLOCK as u64
+        {
+            log("[oxfs] mount: the inode count doesn't match the inode file (damaged): not mounted\n");
+            return false;
+        }
+        self.inodes = InodeTable { file: self.sane_inode(sb.inode_file), count, free: 0, hint: 0 };
         let free = (0..count).filter(|&n| self.read_inode(n).kind == InodeKind::Free).count() as u32;
         self.inodes.free = free;
         // A bitmap, inode file or inode that points past the device can't be read: such a file
         // system is damaged past mounting (fsck_oxfs says so), not one to run writes on.
-        if buf::failed_reads() != failed_before {
+        if buf::failed_reads() != failed_before || bad_pointers() != bad_before {
             log("[oxfs] mount: the metadata points past the device (damaged): not mounted\n");
             return false;
         }
