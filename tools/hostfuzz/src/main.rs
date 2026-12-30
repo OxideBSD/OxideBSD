@@ -1,6 +1,8 @@
 //! Host-side mutation fuzzer for the parsers OxideBSD's kernel and userland share (the on-disk
 //! formats: partition tables, oxfs, FAT, ISO 9660; the text formats: fstab, passwd, group, ttys,
-//! crontab, mtree, termcap-style capabilities, syslog; certificates; regexes; EFI device paths).
+//! crontab, mtree, termcap-style capabilities, syslog; certificates; regexes; EFI device paths; the
+//! DHCP and tar parsers; the USB configuration descriptor walkers, copied out of the kernel's sources
+//! by build.rs). DNS replies (musl's parser, C) have their own driver: `dns/run.sh`.
 //!
 //! No cargo-fuzz here: a seeded xorshift mutates hand-written seeds (bit flips, byte
 //! replacement, insertion, deletion, splices, interesting integers) and calls each target under
@@ -25,6 +27,11 @@ use std::time::{Duration, Instant};
 mod dhcp;
 #[allow(dead_code)]
 mod tarfmt;
+/// The kernel's own USB descriptor parsers, copied out of sys/drivers/usb by build.rs.
+#[allow(dead_code)]
+mod usbparse {
+    include!(concat!(env!("OUT_DIR"), "/usb_parsers.rs"));
+}
 
 const HANG_SECS: u64 = 10;
 static CALL_STARTED_MS: AtomicU64 = AtomicU64::new(0);
@@ -580,6 +587,36 @@ fn seeds_tar() -> Vec<Vec<u8>> {
     vec![blk, s("30 mtime=1234567890.123456789\n11 path=a/b\n"), s("*.o\0src/foo.o"), s("/old/new/gp\0old/x")]
 }
 
+fn t_usb(b: &[u8]) {
+    // What the driver relies on: an endpoint it configures is a real one (number 1..=15, not the
+    // control endpoint, whose context it would overwrite) of the right direction.
+    if let Some(c) = usbparse::storage::parse_bot_config(b) {
+        assert!(c.in_ep & 0x80 != 0 && c.out_ep & 0x80 == 0, "bot endpoint direction");
+        assert!(c.in_ep & 0x0F != 0 && c.out_ep & 0x0F != 0, "bot endpoint 0 (the control endpoint)");
+        assert!(c.in_max_packet <= 0x7FF && c.out_max_packet <= 0x7FF, "bot max packet");
+    }
+    if let Some(c) = usbparse::hid::parse_hid_keyboard_config(b) {
+        assert!(c.endpoint_address & 0x80 != 0, "hid endpoint direction");
+        assert!(c.endpoint_address & 0x0F != 0, "hid endpoint 0 (the control endpoint)");
+        assert!(c.max_packet_size <= 0x7FF, "hid max packet");
+    }
+}
+fn seeds_usb() -> Vec<Vec<u8>> {
+    let cfg = |len: u16, iface: [u8; 9], eps: &[[u8; 7]]| {
+        let mut v = vec![9, 2, len as u8, (len >> 8) as u8, 1, 1, 0, 0x80, 50];
+        v.extend_from_slice(&iface);
+        for e in eps {
+            v.extend_from_slice(e);
+        }
+        v
+    };
+    let bot = cfg(32, [9, 4, 0, 0, 2, 8, 6, 0x50, 0], &[[7, 5, 0x81, 2, 0, 2, 0], [7, 5, 0x02, 2, 0, 2, 0]]);
+    let kbd = cfg(34, [9, 4, 0, 0, 1, 3, 1, 1, 0], &[[7, 5, 0x81, 3, 8, 0, 10]]);
+    let mut kbd_hid = kbd.clone();
+    kbd_hid.splice(18..18, [9, 0x21, 0x11, 1, 0, 1, 0x22, 63, 0]);
+    vec![bot, kbd, kbd_hid]
+}
+
 fn targets() -> Vec<Target> {
     vec![
         ("part", seeds_part, t_part),
@@ -602,6 +639,7 @@ fn targets() -> Vec<Target> {
         ("flate", seeds_flate, t_flate),
         ("dhcp", seeds_dhcp, t_dhcp),
         ("tar", seeds_tar, t_tar),
+        ("usb", seeds_usb, t_usb),
     ]
 }
 
