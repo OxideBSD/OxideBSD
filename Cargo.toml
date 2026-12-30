@@ -115,7 +115,7 @@ exclude = ["lib/libcd9660", "lib/libcertstore", "lib/libkern-mod", "lib/libkthre
 
 [package]
 name = "oxidebsd"
-version = "0.3.0-rc1"
+version = "0.3.0-rc2"
 edition = "2024"
 license = "BSD-3-Clause"
 
