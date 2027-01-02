@@ -1127,6 +1127,7 @@ impl Protocol for Tcp {
         if ip != ifnet::ANY && !ifnet::is_local(ip) {
             return Err(EADDRNOTAVAIL);
         }
+        super::check_reserved_port(port)?;
         let port = if port == 0 { state.alloc_ephemeral_port().ok_or(EADDRINUSE)? } else { port };
         if let Some(TcpSocket::Unbound { local_port, local_addr }) = state.sockets.get_mut(&so) {
             *local_port = Some(port);

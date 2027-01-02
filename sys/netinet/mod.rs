@@ -47,6 +47,16 @@ pub(crate) fn parse_sockaddr_in(addr: &[u8]) -> Option<(Ipv4Addr, u16)> {
     Some((addr[4..8].try_into().unwrap(), port))
 }
 
+/// The ports below `IPPORT_RESERVED` (1024) are root's to bind (FreeBSD, NetBSD and OpenBSD all keep
+/// this): a service on one is trusted to be the system's own. `EACCES` for anyone else.
+pub(crate) fn check_reserved_port(port: u16) -> Result<(), i64> {
+    const IPPORT_RESERVED: u16 = 1024;
+    if port != 0 && port < IPPORT_RESERVED && crate::process::oxidebsd_current_uid() != 0 {
+        return Err(13);
+    }
+    Ok(())
+}
+
 /// A `struct sockaddr_in`.
 pub(crate) fn sockaddr_in(ip: Ipv4Addr, port: u16) -> SockAddr {
     let mut bytes = alloc::vec![0u8; SOCKADDR_IN_LEN];

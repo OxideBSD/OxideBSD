@@ -152,6 +152,7 @@ impl Protocol for Udp {
         if local_addr != crate::net::ifnet::ANY && !crate::net::ifnet::is_local(local_addr) {
             return Err(EADDRNOTAVAIL);
         }
+        super::check_reserved_port(port)?;
         let mut state = STATE.lock();
         if state.sockets.get(&so).ok_or(EBADF as i64)?.local_port.is_some() {
             return Err(EINVAL as i64);
