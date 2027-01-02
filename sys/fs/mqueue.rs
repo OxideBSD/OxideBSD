@@ -65,7 +65,7 @@ use spin::Mutex;
 use crate::process::scheduler;
 use crate::process::{self, BlockReason, Pid, ProcState};
 use crate::syscall::{
-    EAGAIN, EBADF, EBUSY, EEXIST, EINTR, EINVAL, EMSGSIZE, ENAMETOOLONG, ENOENT, ETIMEDOUT,
+    EACCES, EAGAIN, EBADF, EBUSY, EEXIST, EINTR, EINVAL, EMSGSIZE, ENAMETOOLONG, ENOENT, ETIMEDOUT,
 };
 
 const O_ACCMODE: u64 = 3;
@@ -124,6 +124,12 @@ struct MessageQueue {
     open_count: u32,
     unlinked: bool,
     notify: Option<Notify>,
+    /// Who made the queue and with what permission bits (`mode & !umask` at `mq_open(O_CREAT)`):
+    /// opening it again needs read and/or write access by these (`sysv_ipc::check_access`: root
+    /// always has it), and only the owner (or root) may `mq_unlink` it.
+    uid: u32,
+    gid: u32,
+    mode: u32,
     /// The `real_fd` that currently owns `notify`, if any -- real POSIX `mq_close(3)`: closing the
     /// descriptor a notification was registered through removes that registration, freeing the
     /// queue for another process to register one (`mq_close/2-1.c`). `notify`/`notify_owner_fd`
@@ -254,8 +260,11 @@ fn resolve_deadline(at_ptr: u64) -> Result<u64, u64> {
 /// is accepted but unused -- this port has no permission model for the mqueue namespace, same
 /// honesty tier as `oxfs`'s own pre-permission-model days.
 pub(crate) fn do_mq_open(name_ptr: u64, flags: u64, mode: u64, attr_ptr: u64) -> Result<u64, u64> {
-    let _ = mode;
     let name = read_cstr(name_ptr, MQ_NAME_MAX)?;
+    let (uid, gid) = (
+        crate::process::oxidebsd_current_uid() as u32,
+        crate::process::oxidebsd_current_gid() as u32,
+    );
     if name.is_empty() {
         return Err(EINVAL);
     }
@@ -267,6 +276,15 @@ pub(crate) fn do_mq_open(name_ptr: u64, flags: u64, mode: u64, attr_ptr: u64) ->
     let mq_id = if let Some(&id) = names.get(&name) {
         if creat && excl {
             return Err(EEXIST);
+        }
+        // An existing queue: the open's access mode against the queue's permission bits.
+        if let Some(q) = QUEUES.lock().get(&id) {
+            let acc = flags & O_ACCMODE;
+            let read_ok = acc == 1 || crate::fs::sysv_ipc::check_access(q.uid, q.gid, q.mode, uid, gid, false);
+            let write_ok = acc == 0 || crate::fs::sysv_ipc::check_access(q.uid, q.gid, q.mode, uid, gid, true);
+            if !read_ok || !write_ok {
+                return Err(EACCES);
+            }
         }
         id
     } else {
@@ -297,6 +315,9 @@ pub(crate) fn do_mq_open(name_ptr: u64, flags: u64, mode: u64, attr_ptr: u64) ->
                 open_count: 0,
                 unlinked: false,
                 notify: None,
+                uid,
+                gid,
+                mode: (mode as u32 & 0o777) & !(crate::process::oxidebsd_current_umask() as u32),
                 notify_owner_fd: None,
             },
         );
@@ -363,10 +384,16 @@ extern "C" fn mq_close(real_fd: u64) -> i64 {
 /// open descriptor closes (`mq_close`'s own doc comment).
 pub(crate) fn do_mq_unlink(name_ptr: u64) -> Result<u64, u64> {
     let name = read_cstr(name_ptr, MQ_NAME_MAX)?;
+    let uid = crate::process::oxidebsd_current_uid() as u32;
     let mut names = NAMES.lock();
-    let Some(id) = names.remove(&name) else {
+    let Some(&id) = names.get(&name) else {
         return Err(ENOENT);
     };
+    // Only the queue's owner, or root, may remove its name.
+    if uid != 0 && QUEUES.lock().get(&id).is_some_and(|q| q.uid != uid) {
+        return Err(EACCES);
+    }
+    names.remove(&name);
     drop(names);
     let mut queues = QUEUES.lock();
     if let Some(q) = queues.get_mut(&id) {
