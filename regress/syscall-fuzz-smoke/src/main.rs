@@ -29,7 +29,7 @@
 #![no_std]
 #![no_main]
 
-mod sweep;
+pub(crate) mod sweep;
 
 use core::arch::asm;
 use core::hint::spin_loop;
@@ -1189,6 +1189,205 @@ fn directed_straddling_ranges(_fds: (u64, u64, u64)) -> Option<&'static [u8]> {
     None
 }
 
+/// A mapping whose last page is the last page of the user range (`VM_MAXUSER` is one past it, and
+/// the next page up is not a canonical address): every path that walks its pages must stop at the
+/// last one, not step over it (`Page::range_inclusive` does, and panics in `VirtAddr`). Anonymous,
+/// shared anonymous, file and SysV shared memory mappings, and the calls that then walk them.
+fn directed_top_of_user_range(fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    const TOP: u64 = 0x7fff_ffff_f000;
+    let rw = PROT_READ | PROT_WRITE;
+    for (npages, flags, fd) in [
+        (1, MAP_FIXED | MAP_ANON | MAP_PRIVATE, 0xffff_ffffu64),
+        (2, MAP_FIXED | MAP_ANON | MAP_PRIVATE, 0xffff_ffff),
+        (1, MAP_FIXED | MAP_ANON | MAP_SHARED, 0xffff_ffff),
+        (1, MAP_FIXED | MAP_PRIVATE, fds.0),
+        (2, MAP_FIXED | MAP_SHARED, fds.0),
+    ] {
+        let base = TOP + PAGE - npages * PAGE;
+        let len = npages * PAGE;
+        if unsafe { syscall4(SYS_MMAP, base, len, rw | flags << 8, fd) } == Ok(base) {
+            unsafe {
+                write_volatile(base as *mut u8, 1);
+                write_volatile((base + len - 1) as *mut u8, 2);
+                let _ = syscall(SYS_MPROTECT, base, len, PROT_READ);
+                let _ = syscall(SYS_MLOCK, base, len, 0);
+                let _ = syscall(SYS_MSYNC, base, len, 4);
+                let _ = syscall(SYS_MUNLOCK, base, len, 0);
+                let _ = syscall(SYS_MUNMAP, base, len, 0);
+            }
+        }
+    }
+    // SysV shared memory at an address of the caller's choosing (shmat takes one).
+    const SYS_SHMGET: u64 = 542;
+    const SYS_SHMAT: u64 = 543;
+    const SYS_SHMCTL: u64 = 544;
+    const SYS_SHMDT: u64 = 545;
+    for npages in [1u64, 3] {
+        let Ok(id) = (unsafe { syscall(SYS_SHMGET, 0, npages * PAGE, 0o1000 | 0o600) }) else {
+            continue;
+        };
+        let base = TOP + PAGE - npages * PAGE;
+        if unsafe { syscall(SYS_SHMAT, id, base, 0) } == Ok(base) {
+            unsafe {
+                write_volatile(base as *mut u8, 1);
+                write_volatile((base + npages * PAGE - 1) as *mut u8, 2);
+                let _ = syscall(SYS_SHMDT, base, 0, 0);
+            }
+        }
+        unsafe {
+            let _ = syscall(SYS_SHMCTL, id, 0, 0); // IPC_RMID
+        }
+    }
+    None
+}
+
+/// Forks a child that makes one system call and reports whether it came back (and with what errno);
+/// the parent gives it a moment and kills it. `blocks` is what a correct kernel does with the call:
+/// a sleep for a huge time must still be asleep, not have wrapped round to an instant timeout.
+/// A kernel panic (an overflow in the kernel's deadline arithmetic) fails the whole test.
+fn timeout_probe(nr: u64, a: [u64; 4], blocks: bool) -> Option<&'static [u8]> {
+    const SYS_KILL: u64 = 116;
+    let pid = match unsafe { syscall(SYS_FORK, 0, 0, 0) } {
+        Ok(0) => {
+            let r = unsafe { syscall4(nr, a[0], a[1], a[2], a[3]) };
+            if !blocks {
+                // Stay alive while an armed timer's first expiry and its re-arm run.
+                let t0 = sweep::now_ms();
+                while sweep::now_ms().saturating_sub(t0) < 40 {
+                    spin_loop();
+                }
+            }
+            exit(match r {
+                Ok(_) => 0,
+                Err(e) => e.clamp(1, 255),
+            })
+        }
+        Ok(pid) => pid,
+        Err(_) => return Some(b"fork failed"),
+    };
+    let start = sweep::now_ms();
+    let mut status: i32 = 0;
+    let mut done = false;
+    while sweep::now_ms().saturating_sub(start) < 80 {
+        if let Ok(p) = unsafe { syscall(SYS_WAIT4, pid, &mut status as *mut i32 as u64, 1) }
+            && p != 0
+        {
+            done = true;
+            break;
+        }
+        let _ = unsafe { syscall(24, 0, 0, 0) }; // sched_yield
+    }
+    if !done {
+        let _ = unsafe { syscall(SYS_KILL, pid, 9, 0) };
+        let _ = unsafe { syscall(SYS_WAIT4, pid, &mut status as *mut i32 as u64, 0) };
+        return None;
+    }
+    if blocks && status & 0x7f == 0 {
+        write_bytes(b"system call ");
+        write_num(nr);
+        write_bytes(b" args ");
+        write_hex(a[0]);
+        write_bytes(b" ");
+        write_hex(a[1]);
+        write_bytes(b" returned with errno ");
+        write_num(((status >> 8) & 0xff) as u64);
+        write_bytes(b" for a timeout of years; ");
+        return Some(b"a huge timeout was cut short (the deadline wrapped)");
+    }
+    None
+}
+
+/// Timeouts a program chooses: `tv_sec` is any `i64`. The kernel turns them into tick and cycle
+/// deadlines with multiplications and additions that overflow (a kernel panic with overflow checks
+/// on, a deadline in the past without): every sleep, wait and timer call is made with huge values.
+fn directed_huge_timeouts(_fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    const SYS_NANOSLEEP: u64 = 139;
+    const SYS_CLOCK_NANOSLEEP: u64 = 230;
+    const SYS_SETITIMER: u64 = 156;
+    const SYS_TIMER_CREATE: u64 = 531;
+    const SYS_TIMER_SETTIME: u64 = 532;
+    const SYS_SELECT: u64 = 23;
+    const SYS_PPOLL: u64 = 575;
+    const SYS_FUTEX: u64 = 202;
+    const SYS_SEMGET: u64 = 546;
+    const SYS_SEMTIMEDOP: u64 = 549;
+    const SYS_SIGTIMEDWAIT: u64 = 495;
+    const SYS_CLOCK_SETTIME: u64 = 227;
+    let secs: [i64; 10] = [
+        i64::MAX,
+        i64::MAX / 1000,
+        i64::MAX / 1_000_000,
+        i64::MAX / 1_000_000_000,
+        i64::MAX / 100 + 1,
+        (u64::MAX / 100) as i64 + 1,
+        1 << 50,
+        1 << 40,
+        0x0100_0000_0000_0000,
+        10_000_000_000,
+    ];
+    let semid = unsafe { syscall(SYS_SEMGET, 0, 1, 0o1000 | 0o600) }.unwrap_or(0);
+    let word = 0u32;
+    let sembuf: [u16; 3] = [0, (-1i16) as u16, 0];
+    let sigmask: u64 = 1 << 9; // SIGUSR1
+    let mut siginfo = [0u64; 16];
+    for sec in secs {
+        for nsec in [0i64, 999_999_999] {
+            let ts = [sec, nsec];
+            let tp = ts.as_ptr() as u64;
+            let sel = [0u64, 0, 0, 0, sec as u64, (nsec / 1000) as u64]; // n=0 + pad, no sets, tv
+            let itv = [sec, nsec / 1000, 0, 10_000]; // interval huge, first expiry in 10 ms
+            let itv_big = [sec, nsec / 1000, sec, nsec / 1000];
+            let its = [sec, nsec, sec, nsec];
+            let its_fast = [sec, nsec, 0, 10_000_000]; // interval huge, first expiry in 10 ms
+            let mut r = None;
+            let mut check = |x: Option<&'static [u8]>| {
+                if r.is_none() {
+                    r = x;
+                }
+            };
+            check(timeout_probe(SYS_NANOSLEEP, [tp, 0, 0, 0], true));
+            check(timeout_probe(SYS_CLOCK_NANOSLEEP, [1, 0, tp, 0], true));
+            check(timeout_probe(SYS_CLOCK_NANOSLEEP, [1, 1, tp, 0], true)); // absolute, monotonic
+            check(timeout_probe(SYS_CLOCK_NANOSLEEP, [0, 1, tp, 0], true)); // absolute, realtime
+            check(timeout_probe(SYS_SELECT, [sel.as_ptr() as u64, 0, 0, 0], true));
+            check(timeout_probe(SYS_PPOLL, [0, 0, tp, 0], true));
+            check(timeout_probe(SYS_FUTEX, [&word as *const u32 as u64, 128, 0, tp], true));
+            check(timeout_probe(SYS_SEMTIMEDOP, [semid, sembuf.as_ptr() as u64, 1, tp], true));
+            check(timeout_probe(SYS_SIGTIMEDWAIT, [(&sigmask as *const u64) as u64, siginfo.as_mut_ptr() as u64, tp, 8], true));
+            // Arming timers returns at once; the periodic re-arm runs in the timer interrupt.
+            check(timeout_probe(SYS_SETITIMER, [0, itv.as_ptr() as u64, 0, 0], false));
+            check(timeout_probe(SYS_SETITIMER, [0, itv_big.as_ptr() as u64, 0, 0], false));
+            for (clock, flags, spec) in [(1u64, 0u64, &its), (1, 0, &its_fast), (1, 1, &its), (0, 1, &its), (0, 0, &its_fast)] {
+                let mut id = 0u64;
+                if unsafe { syscall(SYS_TIMER_CREATE, clock, 0, (&mut id) as *mut u64 as u64) }.is_ok() {
+                    let _ = timeout_probe(SYS_TIMER_SETTIME, [id, flags, spec.as_ptr() as u64, 0], false);
+                }
+            }
+            // Setting a clock: root here, so it is parsed. CLOCK_REALTIME only with a time the
+            // kernel must refuse (an accepted one would move this machine's clock for every probe
+            // after it); the CPU-time clocks only change this child's own accounting.
+            for clock in [2u64, 3] {
+                check(timeout_probe(SYS_CLOCK_SETTIME, [clock, tp, 0, 0], false));
+            }
+            if sec.unsigned_abs() > 1 << 40 {
+                check(timeout_probe(SYS_CLOCK_SETTIME, [0, tp, 0, 0], false));
+            }
+            if r.is_some() {
+                write_bytes(b"seconds ");
+                write_hex(sec as u64);
+                write_bytes(b": ");
+                return r;
+            }
+        }
+    }
+    // The periodic timers armed above fire in the timer interrupt with their huge intervals.
+    let start = sweep::now_ms();
+    while sweep::now_ms().saturating_sub(start) < 120 {
+        let _ = unsafe { syscall(24, 0, 0, 0) };
+    }
+    None
+}
+
 /// Files are sparse: making one longer, or writing far past its end, allocates nothing and takes no
 /// time (it used to fill every block in between in one uninterruptible system call: `ftruncate(fd,
 /// 1 << 46)` froze the machine for minutes); the hole reads as zeros, also through a mapping; a file
@@ -1550,6 +1749,8 @@ pub extern "C" fn _start() -> ! {
     ok &= directed(b"SIGKILL ends a process blocked in a console read (valid buffer)", false, |f| directed_kill_console_read(false, f), fds);
     ok &= directed(b"SIGKILL ends a process blocked in a console read (kernel-address buffer)", false, |f| directed_kill_console_read(true, f), fds);
     ok &= directed(b"ranges that run past the user range fail cleanly in every memory call", false, directed_straddling_ranges, fds);
+    ok &= directed(b"a mapping that ends at the top of the user range can be made, walked and unmapped", false, directed_top_of_user_range, fds);
+    ok &= directed(b"huge timeouts in every sleep, wait and timer call neither panic nor wrap", false, directed_huge_timeouts, fds);
     ok &= directed(b"files are sparse: growing is instant, holes read as zeros, cuts stay cut", false, directed_sparse_file, fds);
     ok &= directed(b"fallocate allocates, extends, keeps data, and refuses other modes", false, directed_fallocate, fds);
     ok &= directed(b"one shared page far into a sparse file costs a few pages", false, directed_far_shared_page, fds);

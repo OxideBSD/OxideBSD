@@ -21,6 +21,15 @@
 //! progress (a call that blocks for good) and reports which call it was in, and fails on a child
 //! killed by a signal. A kernel fault or panic fails the test outright, with the call that did it
 //! the last line printed: every call is printed before it is made.
+//!
+//! Two more things make the arguments hostile *inside* a structure: before each call the child refills
+//! its buffers with hostile words (`hostile_fill`: every word a kernel address, a huge length, a
+//! negative count), so a call that takes a pointer to an `iovec`, a `msghdr`, an `argv` array, a
+//! timespec or a `select` request finds its nested pointers and counts hostile, not zero. And the
+//! calls the main sweep skips because they can block (`BLOCKING`: `wait4`, `poll`, `select`, `futex`,
+//! `msgrcv`, `nanosleep`, `execve`, ...) run in `run_blocking`, one child per call and attempt, with a
+//! short watchdog: a child that blocks is killed and that is fine (the leak check and the kernel's
+//! `doomwatch` catch what it leaves behind); a kernel fault, a canary change or a signal death is not.
 
 use super::*;
 
@@ -35,6 +44,12 @@ const SYS_SET_FS_BASE: u64 = 103;
 const SYS_TEST_FUZZ: u64 = 9994;
 
 const SWEEP_ROUNDS: u64 = 4;
+const BLOCK_ATTEMPTS: u64 = 8;
+const BLOCK_CALLS: u64 = 160;
+/// A blocking-sweep child quiet for this long is blocked in its call (which is no finding).
+const BLOCK_STUCK_MS: u64 = 400;
+const BLOCK_SEED_BASE: u64 = 0xB10C_0000_0000_0001;
+const TRUE_PATH: &[u8] = b"/bin/true";
 const CALLS_PER_NR: u64 = 24;
 const MAX_NR: u64 = 600;
 const SWEEP_SEED_BASE: u64 = 0xACE0_0000_0000_0001;
@@ -67,6 +82,14 @@ fn skipped(nr: u64) -> bool {
         | 558 // get_keyevent: blocks
     )
 }
+
+/// What `run_blocking` runs: the calls the main sweep skips that a disposable child can make.
+/// Left out for good: exit/exit_group (nothing to learn), kill/tkill/sigqueue (could hit the parent),
+/// reboot, clock_settime, unmount, nmount (system-wide), close/dup2/close_range (the child's own
+/// descriptors; their arguments are plain integers, fuzzed by the unit tests).
+const BLOCKING: [u64; 25] = [
+    7, 23, 148, 575, 202, 557, 139, 230, 495, 529, 530, 538, 539, 547, 549, 551, 552, 558, 59, 574, 119, 576, 2, 555, 586,
+];
 
 #[repr(C, align(4096))]
 struct Page([u8; 4096]);
@@ -251,6 +274,58 @@ impl Sweep {
         }
     }
 
+    /// One hostile word: a pointer, a length, a negative number, or a small count.
+    fn word(&mut self) -> u64 {
+        match self.rng.below(10) {
+            0..=4 => self.pointer(),
+            5 | 6 => self.pick(&LENS),
+            7 => (self.rng.below(64) as i64).wrapping_neg() as u64,
+            8 => self.rng.below(16),
+            _ => self.rng.next(),
+        }
+    }
+
+    /// Refills one of the buffers (or leaves them as the last call did) so a structure a call reads
+    /// from it has hostile fields: mostly all hostile, or mostly zero with a few hostile words.
+    fn hostile_fill(&mut self) {
+        let mode = self.rng.below(8);
+        if mode >= 6 {
+            return;
+        }
+        let page = self.rng.below(4) as usize;
+        // SAFETY: BUFS is this program's own static, four pages; the words are written volatile so the
+        // compiler cannot see them as dead.
+        let base = unsafe { (&raw mut BUFS).cast::<Page>().add(page).cast::<u64>() };
+        let words = PAGE as usize / 8;
+        match mode {
+            0 | 1 => {
+                for i in 0..words {
+                    let w = self.word();
+                    unsafe { write_volatile(base.add(i), w) };
+                }
+            }
+            2 | 3 => {
+                // A structure of a few words at the start, zeros after (a call that reads `len`
+                // entries of a table walks into the zeros).
+                let head = 2 + self.rng.below(14) as usize;
+                for i in 0..words {
+                    let w = if i < head { self.word() } else { 0 };
+                    unsafe { write_volatile(base.add(i), w) };
+                }
+            }
+            _ => {
+                for i in 0..words {
+                    unsafe { write_volatile(base.add(i), 0) };
+                }
+                for _ in 0..1 + self.rng.below(4) {
+                    let at = self.rng.below(32) as usize;
+                    let w = self.word();
+                    unsafe { write_volatile(base.add(at), w) };
+                }
+            }
+        }
+    }
+
     /// Prints a call before it is made: a kernel fault leaves it as the last line.
     fn announce(&self, nr: u64, a: &[u64; 4]) {
         let mut buf = [0u8; 128];
@@ -386,6 +461,7 @@ fn child(round: u64, pool: Pool, hb: u64, fd_file: u64) -> ! {
         }
         free_before = free;
         for _ in 0..CALLS_PER_NR {
+            sw.hostile_fill();
             let mut a = [sw.arg(0), sw.arg(1), sw.arg(2), sw.arg(3)];
             tame(nr, &mut a);
             calls += 1;
@@ -409,6 +485,131 @@ fn child(round: u64, pool: Pool, hb: u64, fd_file: u64) -> ! {
     }
     sw.check_files(fd_file);
     exit(0)
+}
+
+/// The child of the blocking sweep: one call number, `BLOCK_CALLS` hostile calls.
+fn blocking_child(nr: u64, attempt: u64, pool: Pool, hb: u64, fd_file: u64) -> ! {
+    const OUT: u64 = 50;
+    let _ = unsafe { syscall(SYS_DUP2, STDOUT, OUT, 0) };
+    OUT_FD.store(OUT, core::sync::atomic::Ordering::Relaxed);
+    let _ = unsafe { syscall(SYS_DUP2, pool.slave, 1, 0) };
+    let _ = unsafe { syscall(SYS_DUP2, pool.slave, 2, 0) };
+    let mut sw = Sweep { rng: Rng((BLOCK_SEED_BASE + nr * 1000 + attempt) | 1), pool, round: nr, hb };
+    for i in 0..BLOCK_CALLS {
+        sw.hostile_fill();
+        let mut a = [sw.arg(0), sw.arg(1), sw.arg(2), sw.arg(3)];
+        tame(nr, &mut a);
+        match nr {
+            7 => {
+                // A zombie to reap, so the status and rusage pointers are written, not just parsed.
+                if let Ok(0) = unsafe { syscall(SYS_FORK, 0, 0, 0) } {
+                    exit(0);
+                }
+                for _ in 0..4 {
+                    let _ = unsafe { syscall(SYS_SCHED_YIELD, 0, 0, 0) };
+                }
+                if sw.rng.chance(2) {
+                    a[0] = u64::MAX;
+                }
+                a[2] |= WNOHANG;
+            }
+            // A thread (CLONE_VM, CLONE_THREAD) would run on the hostile stack this call names.
+            555 => a[0] &= !(0x100 | 0x10000),
+            59 if sw.rng.chance(2) => {
+                a[0] = TRUE_PATH.as_ptr() as u64;
+                a[1] = TRUE_PATH.len() as u64;
+            }
+            _ => {}
+        }
+        unsafe {
+            write_volatile(sw.hb as *mut u64, i + 1);
+            write_volatile((sw.hb + 8) as *mut u64, nr);
+        }
+        sw.announce(nr, &a);
+        let r = unsafe { syscall4(nr, a[0], a[1], a[2], a[3]) };
+        if r == Ok(0) && matches!(nr, 2 | 555 | 586) {
+            exit(0); // the new process
+        }
+        sw.check();
+    }
+    sw.check_files(fd_file);
+    exit(0)
+}
+
+/// Runs the calls the main sweep skips (`BLOCKING`), each in disposable children.
+fn run_blocking(pool: &Pool, hb: u64, fd_file: u64) {
+    let free_before = mem_free_kib();
+    for &nr in BLOCKING.iter() {
+        let mut blocked = 0u64;
+        for attempt in 0..BLOCK_ATTEMPTS {
+            unsafe {
+                write_volatile(hb as *mut u64, 0);
+                write_volatile((hb + 8) as *mut u64, 0);
+            }
+            let pid = match unsafe { syscall(SYS_FORK, 0, 0, 0) } {
+                Ok(0) => blocking_child(nr, attempt, build_copy(pool), hb, fd_file),
+                Ok(pid) => pid,
+                Err(_) => fail(b"blocking sweep: fork"),
+            };
+            let (mut last, mut since) = (0u64, now_ms());
+            let mut status: i32 = 0;
+            let mut killed = false;
+            loop {
+                match unsafe { syscall(SYS_WAIT4, pid, &mut status as *mut i32 as u64, WNOHANG) } {
+                    Ok(0) => {}
+                    Ok(_) => break,
+                    Err(_) => fail(b"blocking sweep: wait4"),
+                }
+                let progress = unsafe { read_volatile(hb as *const u64) };
+                if progress != last {
+                    (last, since) = (progress, now_ms());
+                } else if now_ms().saturating_sub(since) > BLOCK_STUCK_MS {
+                    let _ = unsafe { syscall(SYS_KILL, pid, SIGKILL, 0) };
+                    let _ = unsafe { syscall(SYS_WAIT4, pid, &mut status as *mut i32 as u64, 0) };
+                    killed = true;
+                    blocked += 1;
+                    break;
+                }
+                let _ = unsafe { syscall(SYS_SCHED_YIELD, 0, 0, 0) };
+            }
+            let status = status as u64;
+            if !killed && status & 0x7f != 0 && status & 0x7f != SIGPIPE {
+                write_bytes(b"syscall-fuzz-smoke: the blocking sweep's child was killed by signal ");
+                write_num(status & 0x7f);
+                write_bytes(b" in system call ");
+                write_num(nr);
+                write_bytes(b" (the call above)\n");
+                fail(b"a hostile call killed its caller");
+            }
+            if !killed && status & 0x7f == 0 && (status >> 8) & 0xff != 0 {
+                fail(b"the blocking sweep reported a finding (above)");
+            }
+            if step(1, 0) != 0 {
+                write_bytes(b"syscall-fuzz-smoke: kernel memory changed in the blocking sweep, system call ");
+                write_num(nr);
+                write_bytes(b" (the call above)\n");
+                fail(b"kernel memory changed");
+            }
+            // Strays (zombies from wait4's helper, forks, a successful exec) are ours now.
+            while let Ok(n) = unsafe { syscall(SYS_WAIT4, u64::MAX, 0, WNOHANG) } {
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+        write_bytes(b"  blocking sweep: call ");
+        write_num(nr);
+        write_bytes(b", blocked in ");
+        write_num(blocked);
+        write_bytes(b" of ");
+        write_num(BLOCK_ATTEMPTS);
+        write_bytes(b" children\n");
+    }
+    write_bytes(b"syscall-fuzz-smoke: free memory across the blocking sweep ");
+    write_num(free_before);
+    write_bytes(b" KiB -> ");
+    write_num(mem_free_kib());
+    write_bytes(b" KiB\n");
 }
 
 /// Runs the sweep: `SWEEP_ROUNDS` children, each watched.
@@ -487,6 +688,8 @@ pub fn run(fds: (u64, u64, u64)) {
         }
     }
     write_bytes(b"syscall-fuzz-smoke: the hostile-pointer sweep found nothing\n");
+    run_blocking(&pool, hb, fds.0);
+    write_bytes(b"syscall-fuzz-smoke: the blocking-call sweep found nothing\n");
     post_probe(fds);
 }
 
