@@ -6,7 +6,8 @@
 //!   `set*id` rules, group permission, `kill` permission, a set-user-ID-root copy of this program
 //!   (`suid`), a set-user-ID script (`script`), the clearing of set-ID bits by a write and by
 //!   `chown`, a set-user-ID program on a `nosuid` mount, and `/proc/self/status`. Reports
-//!   through `SYS_TEST_EXIT`.
+//!   through `SYS_TEST_EXIT`. It also runs `privileged_operations`, the audit of what a user must be
+//!   refused (clock, hostname, devices, mounts, other users' files, IPC, sysctl, /dev, /proc).
 
 use std::ffi::CString;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -169,6 +170,225 @@ fn sudo_prerequisites() {
 }
 
 /// The unprivileged child (uid 1000, gid 1000, groups {20}).
+// ---- privilege matrix (rc3 audit): what uid 1000 must NOT be able to do ---------------------------
+
+const PM_ROOT_FILE: &str = "/tmp/pm-root-file";
+const PM_SHM_KEY: libc::key_t = 0x5053_0001;
+const PM_SEM_KEY: libc::key_t = 0x5053_0002;
+const PM_MSG_KEY: libc::key_t = 0x5053_0003;
+const PM_MQ_NAME: &str = "/pm-mq";
+
+/// Findings of `privileged_operations`, collected so one run shows every hole, not the first.
+struct Holes(Vec<String>);
+
+impl Holes {
+    /// `r` is a libc return value (-1 on failure, errno set): it must have failed with one of `want`.
+    fn denied(&mut self, what: &str, r: i64, want: &[i32]) {
+        let e = errno();
+        if r != -1 {
+            self.0.push(format!("{what}: succeeded (returned {r}), wanted one of errno {want:?}"));
+        } else if !want.contains(&e) {
+            self.0.push(format!("{what}: failed with errno {e}, wanted one of {want:?}"));
+        } else {
+            println!("cred-smoke: ok: {what}: denied (errno {e})");
+        }
+    }
+    fn expect(&mut self, ok: bool, what: &str) {
+        if ok {
+            println!("cred-smoke: ok: {what}");
+        } else {
+            self.0.push(what.to_string());
+        }
+    }
+}
+
+/// Run as root before the fork: the objects a user must not be able to touch.
+fn privileged_setup() {
+    unsafe {
+        let shm = libc::shmget(PM_SHM_KEY, 4096, libc::IPC_CREAT | 0o600);
+        let sem = libc::semget(PM_SEM_KEY, 1, libc::IPC_CREAT | 0o600);
+        let msg = libc::msgget(PM_MSG_KEY, libc::IPC_CREAT | 0o600);
+        if shm < 0 || sem < 0 || msg < 0 {
+            finish(false, &format!("root can't make SysV IPC objects: {shm} {sem} {msg} (errno {})", errno()));
+        }
+        let mq = CString::new(PM_MQ_NAME).unwrap();
+        let q = libc::mq_open(mq.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o600 as libc::mode_t, std::ptr::null::<libc::c_void>());
+        if q < 0 {
+            finish(false, &format!("root can't mq_open: errno {}", errno()));
+        }
+        libc::mq_close(q);
+    }
+    std::fs::write(PM_ROOT_FILE, b"root's").unwrap();
+    std::fs::set_permissions(PM_ROOT_FILE, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+/// Mounts a tmpfs on `dir` through `nmount(2)`; the raw result.
+fn nmount_tmpfs(dir: &str) -> i64 {
+    let pairs = ["fstype", "tmpfs", "fspath", dir];
+    let strings: Vec<CString> = pairs.iter().map(|p| CString::new(*p).unwrap()).collect();
+    let iov: Vec<libc::iovec> = strings
+        .iter()
+        .map(|s| libc::iovec { iov_base: s.as_ptr() as *mut _, iov_len: s.as_bytes_with_nul().len() })
+        .collect();
+    unsafe { libc::syscall(SYS_NMOUNT, iov.as_ptr(), iov.len() as libc::c_uint, 0) as i64 }
+}
+
+/// As uid 1000: everything a program without privilege must be refused. Every hole is listed at the end.
+fn privileged_operations() {
+    let mut h = Holes(Vec::new());
+    let (eperm, eacces) = (libc::EPERM, libc::EACCES);
+    let cstr = |s: &str| CString::new(s).unwrap();
+
+    unsafe {
+        // The machine's identity and clock.
+        h.denied("sethostname", libc::sethostname(c"pm".as_ptr(), 2) as i64, &[eperm]);
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        libc::clock_gettime(libc::CLOCK_REALTIME, &mut now);
+        h.denied("clock_settime(CLOCK_REALTIME)", libc::clock_settime(libc::CLOCK_REALTIME, &now) as i64, &[eperm]);
+        h.denied("clock_settime(CLOCK_PROCESS_CPUTIME_ID)", libc::clock_settime(libc::CLOCK_PROCESS_CPUTIME_ID, &now) as i64, &[eperm]);
+        h.denied("reboot", libc::reboot(0x0123_4567) as i64, &[eperm]);
+
+        // Devices, mounts, the root.
+        let dev = libc::makedev(1, 3);
+        let chr = cstr("/tmp/pm-chr");
+        h.denied("mknod character device", libc::mknod(chr.as_ptr(), libc::S_IFCHR | 0o666, dev) as i64, &[eperm]);
+        let blk = cstr("/tmp/pm-blk");
+        h.denied("mknod block device", libc::mknod(blk.as_ptr(), libc::S_IFBLK | 0o666, libc::makedev(8, 0)) as i64, &[eperm]);
+        let fifo = cstr("/tmp/pm-fifo");
+        h.expect(libc::mknod(fifo.as_ptr(), libc::S_IFIFO | 0o600, 0) == 0, "mknod of a FIFO needs no privilege");
+        libc::unlink(fifo.as_ptr());
+        h.denied("chroot", libc::chroot(cstr("/tmp").as_ptr()) as i64, &[eperm]);
+        let dir = "/tmp/pm-mnt";
+        let _ = std::fs::create_dir_all(dir);
+        h.denied("nmount", nmount_tmpfs(dir), &[eperm]);
+        h.denied("unmount /", libc::syscall(176, cstr("/").as_ptr(), 1u64, 0u64) as i64, &[eperm]);
+
+        // Scheduling and resources of other processes.
+        h.denied("setpriority(-10)", libc::setpriority(libc::PRIO_PROCESS, 0, -10) as i64, &[eperm, eacces]);
+        h.denied("setpriority on pid 1", libc::setpriority(libc::PRIO_PROCESS, 1, 5) as i64, &[eperm, eacces, libc::ESRCH]);
+        let mut param: libc::sched_param = std::mem::zeroed();
+        param.sched_priority = 10;
+        h.denied("sched_setscheduler(SCHED_FIFO)", libc::sched_setscheduler(0, libc::SCHED_FIFO, &param) as i64, &[eperm]);
+        h.denied("sched_setscheduler(pid 1)", libc::sched_setscheduler(1, libc::SCHED_OTHER, &std::mem::zeroed::<libc::sched_param>()) as i64, &[eperm, libc::ESRCH]);
+        let lim = libc::rlimit { rlim_cur: 1, rlim_max: 1 };
+        h.denied("prlimit on pid 1", libc::prlimit(1, libc::RLIMIT_NOFILE, &lim, std::ptr::null_mut()) as i64, &[eperm, libc::ESRCH, eacces]);
+        let mut cur = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        libc::getrlimit(libc::RLIMIT_CORE, &mut cur);
+        if cur.rlim_max != libc::RLIM_INFINITY {
+            let raise = libc::rlimit { rlim_cur: cur.rlim_cur, rlim_max: cur.rlim_max + 1 };
+            h.denied("raise a hard limit", libc::setrlimit(libc::RLIMIT_CORE, &raise) as i64, &[eperm]);
+        }
+        h.denied("kill(1, SIGKILL)", libc::kill(1, libc::SIGKILL) as i64, &[eperm]);
+        h.denied("setpgid(1)", libc::setpgid(1, 1) as i64, &[eperm, libc::ESRCH, libc::EACCES]);
+
+        // Root's file in a sticky directory: the owner of the directory entry is not the caller.
+        let rf = cstr(PM_ROOT_FILE);
+        h.denied("unlink of root's file in /tmp", libc::unlink(rf.as_ptr()) as i64, &[eperm, eacces]);
+        let renamed = cstr("/tmp/pm-renamed");
+        h.denied("rename of root's file in /tmp", libc::rename(rf.as_ptr(), renamed.as_ptr()) as i64, &[eperm, eacces]);
+        h.denied("chmod of root's file", libc::chmod(rf.as_ptr(), 0o777) as i64, &[eperm]);
+        h.denied("chown of root's file", libc::chown(rf.as_ptr(), USER, USER) as i64, &[eperm]);
+        let times = [libc::timespec { tv_sec: 1, tv_nsec: 0 }, libc::timespec { tv_sec: 1, tv_nsec: 0 }];
+        h.denied("utimensat of root's file", libc::utimensat(libc::AT_FDCWD, rf.as_ptr(), times.as_ptr(), 0) as i64, &[eperm, eacces]);
+        h.denied("open root's file for writing", libc::open(rf.as_ptr(), libc::O_WRONLY) as i64, &[eacces]);
+        // (A hard link to another user's file is allowed: FreeBSD, NetBSD and OpenBSD all do.)
+
+        // Ports below 1024.
+        let s = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        let mut sa: libc::sockaddr_in = std::mem::zeroed();
+        sa.sin_family = libc::AF_INET as _;
+        sa.sin_port = 80u16.to_be();
+        h.denied("bind to port 80", libc::bind(s, (&sa as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as _) as i64, &[eacces, eperm]);
+        libc::close(s);
+
+        // SysV and POSIX IPC that root made with mode 0600.
+        let shm = libc::shmget(PM_SHM_KEY, 4096, 0);
+        h.denied("shmget of root's 0600 segment", shm as i64, &[eacces]);
+        h.denied("semget of root's 0600 set", libc::semget(PM_SEM_KEY, 1, 0) as i64, &[eacces]);
+        h.denied("msgget of root's 0600 queue", libc::msgget(PM_MSG_KEY, 0) as i64, &[eacces]);
+        h.denied("mq_open of root's 0600 queue", libc::mq_open(cstr(PM_MQ_NAME).as_ptr(), libc::O_RDWR) as i64, &[eacces]);
+    }
+
+    // sysctl: no OID is writable without privilege.
+    let all = Command::new("/sbin/sysctl").arg("-a").output();
+    let mut tried = 0;
+    let mut wrote = Vec::new();
+    if let Ok(out) = all {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let Some((name, value)) = line.split_once(": ").or_else(|| line.split_once('=')) else { continue };
+            let (name, value) = (name.trim(), value.trim());
+            if name.is_empty() || value.contains('\n') {
+                continue;
+            }
+            tried += 1;
+            let st = Command::new("/sbin/sysctl").arg(format!("{name}={value}")).output();
+            if st.map(|o| o.status.success()).unwrap_or(false) {
+                wrote.push(name.to_string());
+            }
+        }
+    }
+    h.expect(tried > 20, &format!("sysctl -a listed {tried} OIDs"));
+    h.expect(wrote.is_empty(), &format!("no sysctl is writable without privilege (writable: {wrote:?})"));
+
+    // Device nodes: the ones a user may open, against the ones it may.
+    let allowed_dev = ["null", "zero", "random", "urandom", "tty", "ptmx", "fb0", "full", "stdin", "stdout", "stderr"];
+    let mut open_nodes = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/dev") {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let path = e.path();
+            if std::fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(true) {
+                continue;
+            }
+            for (acc, tag) in [(libc::O_RDONLY, "r"), (libc::O_RDWR, "rw")] {
+                let c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
+                let fd = unsafe { libc::open(c.as_ptr(), acc | libc::O_NONBLOCK | libc::O_NOCTTY) };
+                if fd >= 0 {
+                    unsafe { libc::close(fd) };
+                    if !allowed_dev.contains(&name.as_str()) {
+                        open_nodes.push(format!("{name}({tag})"));
+                    }
+                }
+            }
+        }
+    }
+    h.expect(open_nodes.is_empty(), &format!("no device node outside the public set opens for uid 1000 (open: {open_nodes:?})"));
+
+    // Another user's /proc entries: what `ps` needs stays readable; the layout of its address space,
+    // its environment and its descriptors don't.
+    for f in ["status", "stat", "cmdline"] {
+        h.expect(std::fs::read(format!("/proc/1/{f}")).is_ok(), &format!("/proc/1/{f} is readable by everyone"));
+    }
+    for f in ["environ", "maps", "map"] {
+        let r = std::fs::read(format!("/proc/1/{f}"));
+        h.expect(r.is_err(), &format!("/proc/1/{f} is closed to another user (read gave {:?})", r.as_ref().map(|v| v.len())));
+    }
+    let fds = std::fs::read_dir("/proc/1/fd").map(|d| d.count()).unwrap_or(0);
+    h.expect(fds == 0, &format!("/proc/1/fd lists nothing to another user ({fds} entries)"));
+    h.expect(std::fs::read_link("/proc/1/fd/0").is_err(), "/proc/1/fd/0 can't be followed by another user");
+    h.expect(std::fs::read("/proc/self/maps").map(|v| !v.is_empty()).unwrap_or(false), "a process reads its own /proc/self/maps");
+    h.expect(std::fs::read_dir("/proc/self/fd").map(|d| d.count() > 0).unwrap_or(false), "a process lists its own /proc/self/fd");
+    let mut proc_writable = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/proc/1") {
+        for e in rd.flatten() {
+            let c = CString::new(e.path().to_string_lossy().as_bytes()).unwrap();
+            let fd = unsafe { libc::open(c.as_ptr(), libc::O_WRONLY | libc::O_NONBLOCK) };
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+                proc_writable.push(e.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    h.expect(proc_writable.is_empty(), &format!("root's /proc entries can't be opened for writing (open: {proc_writable:?})"));
+
+    if !h.0.is_empty() {
+        for hole in &h.0 {
+            eprintln!("cred-smoke: PRIVILEGE HOLE: {hole}");
+        }
+        check(false, &format!("{} privileged operation(s) allowed or misreported (listed above)", h.0.len()));
+    }
+}
+
 fn as_user() -> ! {
     unsafe {
         let groups = [20u32];
@@ -212,6 +432,9 @@ fn as_user() -> ! {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     check(status.contains("Uid:\t1000\t1000\t1000\t1000"), "/proc/self/status Uid line");
     check(status.contains("Groups: 20"), "/proc/self/status Groups line");
+
+    // What a program without privilege must be refused (the rc3 audit).
+    privileged_operations();
 
     // A set-user-ID-root program, and a set-user-ID script.
     let mut suid = Command::new(SUID);
@@ -350,6 +573,7 @@ fn main() {
     }
 
     sudo_prerequisites();
+    privileged_setup();
 
     match unsafe { libc::fork() } {
         0 => as_user(),
