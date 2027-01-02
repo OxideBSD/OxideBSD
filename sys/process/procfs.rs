@@ -261,7 +261,8 @@ fn resident_pages(space: &crate::memory::address_space::AddressSpace, start: u64
 
 /// `/proc/<pid>/map` in FreeBSD procfs's format or, with `linux`, `/proc/<pid>/maps` in Linux's:
 /// one line per entry of the process's map (`vm_map`), the kernel's own pages left out. Paths of
-/// mapped files aren't known yet (FreeBSD's `-`, Linux's blank). `-1` if `pid` is gone.
+/// mapped files aren't known yet (FreeBSD's `-`, Linux's blank). `-2` for a caller that may not
+/// look inside the process (`may_inspect`), `-1` if `pid` is gone.
 pub(crate) extern "C" fn oxidebsd_proc_map(pid: u64, linux: u64, buf_ptr: *mut u8, buf_cap: u64) -> i64 {
     use super::vm_map::{PROT_EXEC, PROT_READ, PROT_WRITE, VmKind};
     let cred = identity::current_cred();
@@ -269,6 +270,10 @@ pub(crate) extern "C" fn oxidebsd_proc_map(pid: u64, linux: u64, buf_ptr: *mut u
     let Some(proc) = lookup(&table, &cred, pid) else {
         return -1;
     };
+    // The layout of another user's address space is what an attack on it needs to know first.
+    if !may_inspect(&cred, proc) {
+        return -2;
+    }
     let Some(space) = proc.address_space.as_ref() else {
         return copy_into(b"", buf_ptr, buf_cap);
     };
@@ -356,6 +361,21 @@ pub(crate) extern "C" fn oxidebsd_proc_cmdline(pid: u64, buf_ptr: *mut u8, buf_c
     copy_into(&proc.cmdline, buf_ptr, buf_cap)
 }
 
+/// Whether `cred` may look inside process `p`: the layout of its address space (what defeats ASLR),
+/// its descriptors, its environment. Its own user (real or effective user ID) and root; anyone else
+/// sees only what `ps` needs (name, state, command line, times).
+fn may_inspect(cred: &identity::Cred, p: &Process) -> bool {
+    let shared = p.shared.lock();
+    cred.privileged() || cred.euid == shared.cred.ruid || cred.euid == shared.cred.euid
+}
+
+/// Whether the caller may look inside `pid` (`may_inspect`); `0` for a process that is gone or hidden.
+pub(crate) extern "C" fn oxidebsd_proc_may_inspect(pid: u64) -> i32 {
+    let cred = identity::current_cred();
+    let table = PROCESS_TABLE.lock();
+    lookup(&table, &cred, pid).is_some_and(|p| may_inspect(&cred, p)) as i32
+}
+
 /// `/proc/<pid>/environ`: the environment the program was started with, in `cmdline`'s format.
 /// Only the process's own user (its real or effective user ID) and root may read it: `-2` for
 /// anyone else, `-1` if `pid` is gone.
@@ -365,11 +385,7 @@ pub(crate) extern "C" fn oxidebsd_proc_environ(pid: u64, buf_ptr: *mut u8, buf_c
     let Some(proc) = lookup(&table, &cred, pid) else {
         return -1;
     };
-    let owner = {
-        let shared = proc.shared.lock();
-        (shared.cred.ruid, shared.cred.euid)
-    };
-    if !cred.privileged() && cred.euid != owner.0 && cred.euid != owner.1 {
+    if !may_inspect(&cred, proc) {
         return -2;
     }
     copy_into(&proc.environ, buf_ptr, buf_cap)

@@ -41,6 +41,7 @@ unsafe extern "C" {
     fn oxidebsd_proc_cmdline(pid: u64, buf: *mut u8, cap: u64) -> i64;
     fn oxidebsd_proc_oom_adj(pid: u64, buf: *mut u8, cap: u64) -> i64;
     fn oxidebsd_proc_environ(pid: u64, buf: *mut u8, cap: u64) -> i64;
+    fn oxidebsd_proc_may_inspect(pid: u64) -> i32;
     fn oxidebsd_proc_wchan(pid: u64, buf: *mut u8, cap: u64) -> i64;
     fn oxidebsd_proc_status(pid: u64, buf: *mut u8, cap: u64) -> i64;
     fn oxidebsd_proc_meminfo(buf: *mut u8, cap: u64) -> i64;
@@ -228,6 +229,12 @@ fn decimal(mut v: u64) -> Vec<u8> {
     digits
 }
 
+/// Whether the caller may look inside process `pid` (its own user, or root): the kernel decides.
+fn inspectable(pid: u32) -> bool {
+    // SAFETY: kernel export.
+    unsafe { oxidebsd_proc_may_inspect(pid as u64) != 0 }
+}
+
 /// `name` in directory `dir`.
 fn child(dir: Node, name: &[u8]) -> Option<Node> {
     let child = match dir {
@@ -255,7 +262,13 @@ fn child(dir: Node, name: &[u8]) -> Option<Node> {
             let leaf = PID_LEAVES.iter().find(|(_, n)| *n == name)?.0;
             (leaf != Leaf::OomAdj).then_some(Node::KThreadFile(t, leaf))?
         }
-        Node::FdDir(p) => Node::FdLink(p, parse_number(name)?),
+        Node::FdDir(p) => {
+            // Another user's descriptors are none of this caller's business.
+            if !inspectable(p) {
+                return None;
+            }
+            Node::FdLink(p, parse_number(name)?)
+        }
         _ => return None,
     };
     child.alive().then_some(child)
@@ -290,6 +303,9 @@ fn nth_entry(dir: Node, n: usize) -> Option<(Vec<u8>, Node)> {
         Node::TaskPid(p) => (n < 3).then(|| (PID_LEAVES[n].1.to_vec(), Node::TaskFile(p, PID_LEAVES[n].0))),
         Node::KThread(t) => (n < 3).then(|| (PID_LEAVES[n].1.to_vec(), Node::KThreadFile(t, PID_LEAVES[n].0))),
         Node::FdDir(p) => {
+            if !inspectable(p) {
+                return None;
+            }
             // SAFETY: kernel export.
             let fd = unsafe { oxidebsd_fd_at(p as u64, n as u64) };
             (fd >= 0).then(|| (decimal(fd as u64), Node::FdLink(p, fd as u32)))
