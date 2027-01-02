@@ -24,6 +24,23 @@ use x86_64::structures::paging::{
 
 use crate::serial_println;
 
+/// The pages from `start` to `end`, both included: `Page::range_inclusive` without its step past the
+/// last page. That step is `VirtAddr::new(end + 4096)`, which panics when `end` is the last page of
+/// the user range (`0x7fff_ffff_f000`): the next address is not canonical. A mapping that ends at the
+/// top of user space (a `MAP_FIXED` mmap, `shmat` at an address, an ELF segment) walks its pages with
+/// this, never with `range_inclusive`.
+pub fn pages_inclusive(
+    start: x86_64::structures::paging::Page<Size4KiB>,
+    end: x86_64::structures::paging::Page<Size4KiB>,
+) -> impl Iterator<Item = x86_64::structures::paging::Page<Size4KiB>> + Clone {
+    let (first, last) = (start.start_address().as_u64() >> 12, end.start_address().as_u64() >> 12);
+    // `n << 12` rebuilds the page's address exactly (the shift only dropped its twelve low zero bits),
+    // and `new_truncate` takes it as canonical, which it is: it is `start` or `end` or between them.
+    (first..=last).map(|n| {
+        x86_64::structures::paging::Page::containing_address(VirtAddr::new_truncate(n << 12))
+    })
+}
+
 /// Builds a mapper over Limine's existing page tables.
 ///
 /// # Safety

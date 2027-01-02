@@ -1083,7 +1083,7 @@ fn map_anon_pages(caller_pid: Pid, base: u64, region_len: u64, prot: u64, shared
     let start_page = Page::<Size4KiB>::containing_address(VirtAddr::new(base));
     let end_page = Page::<Size4KiB>::containing_address(VirtAddr::new(base + region_len - 1));
     with_frame_allocator(|fa| -> Result<(), u64> {
-        for page in Page::range_inclusive(start_page, end_page) {
+        for page in crate::memory::pages_inclusive(start_page, end_page) {
             let frame = fa.allocate_frame().ok_or(ENOMEM)?;
             // SAFETY: frame was just allocated (unused, per BootInfoFrameAllocator's contract),
             // and page falls in this process's own, freshly bump-allocated mmap region.
@@ -1454,7 +1454,7 @@ fn do_mmap_file_backed(
         if let Some(id) = demand {
             let executable = !flags.contains(PageTableFlags::NO_EXECUTE);
             with_frame_allocator(|fa| -> Result<(), u64> {
-                for (i, page) in Page::range_inclusive(start_page, end_page).enumerate() {
+                for (i, page) in crate::memory::pages_inclusive(start_page, end_page).enumerate() {
                     let entry = memory::address_space::leaf_entry_or_create(
                         mapper.level_4_table_mut(),
                         phys_offset,
@@ -1469,7 +1469,7 @@ fn do_mmap_file_backed(
             })?;
         }
         with_frame_allocator(|fa| -> Result<(), u64> {
-            for (i, (page, frame)) in Page::range_inclusive(start_page, end_page).zip(frames.iter()).enumerate() {
+            for (i, (page, frame)) in crate::memory::pages_inclusive(start_page, end_page).zip(frames.iter()).enumerate() {
                 let flags = if cached_pages.get(i) == Some(&true) {
                     flags | memory::address_space::SHARED_LEAF | memory::address_space::CACHED_LEAF
                 } else {
@@ -2127,7 +2127,7 @@ fn range_fully_mapped(caller_pid: Pid, addr: u64, len: u64) -> bool {
     };
     let start_page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
     let end_page = Page::<Size4KiB>::containing_address(VirtAddr::new(end_inclusive));
-    Page::range_inclusive(start_page, end_page).all(|page| {
+    crate::memory::pages_inclusive(start_page, end_page).all(|page| {
         matches!(
             mapper.translate(page.start_address()),
             TranslateResult::Mapped { .. }

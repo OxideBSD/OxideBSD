@@ -359,7 +359,7 @@ pub(crate) fn do_shmat(id: u64, shmaddr: u64, shmflg: u64) -> Result<u64, u64> {
     let start_page = Page::<Size4KiB>::containing_address(VirtAddr::new(base));
     let end_page = Page::<Size4KiB>::containing_address(VirtAddr::new(base + region_len - 1));
     with_frame_allocator(|fa| -> Result<(), u64> {
-        for (page, frame) in Page::range_inclusive(start_page, end_page).zip(frames.iter()) {
+        for (page, frame) in crate::memory::pages_inclusive(start_page, end_page).zip(frames.iter()) {
             // SAFETY: `frame` is one of the segment's own real backing frames (owned by `SEGMENTS`,
             // marked SHARED_LEAF above so real address-space teardown never frees it), and `page`
             // falls in this process's own, freshly bump-allocated shm region, never mapped before.
@@ -418,7 +418,7 @@ pub(crate) fn do_shmdt(shmaddr: u64) -> Result<u64, u64> {
     let start_page = Page::<Size4KiB>::containing_address(VirtAddr::new(shmaddr));
     let end_page =
         Page::<Size4KiB>::containing_address(VirtAddr::new(shmaddr + page_count * 4096 - 1));
-    for page in Page::range_inclusive(start_page, end_page) {
+    for page in crate::memory::pages_inclusive(start_page, end_page) {
         if let Ok((_, flush)) = mapper.unmap(page) {
             flush.flush();
         }

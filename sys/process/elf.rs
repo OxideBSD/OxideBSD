@@ -468,7 +468,7 @@ pub fn load(
             flags |= crate::cpu::nx::no_execute();
         }
 
-        for page in Page::range_inclusive(start_page, end_page) {
+        for page in crate::memory::pages_inclusive(start_page, end_page) {
             // Shared with every other process running this file, read-only. No other segment
             // touches the page, so `mapped_pages` never needs it.
             let cached = elf.cache.zip(elf.cache_page(index, &header, bias, page.start_address().as_u64()));
