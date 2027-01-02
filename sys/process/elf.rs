@@ -446,9 +446,11 @@ pub fn load(
         let mem_end = mem_start
             .checked_add(header.p_memsz)
             .ok_or(ElfError::SegmentOutOfBounds)?;
-        // Only the user range may hold user pages (USERMEM.md section 3.2).
+        // Only the user range may hold user pages (USERMEM.md section 3.2), and a program lives below
+        // its own stack: a segment above `USER_STACK_TOP` would collide with the stack, the shm and
+        // mmap regions, and leave `brk` at the top of user space, where no address exists past it.
         if mem_start < crate::memory::usercopy::VM_MINUSER
-            || mem_end > crate::memory::usercopy::VM_MAXUSER
+            || mem_end > crate::process::USER_STACK_TOP
         {
             return Err(ElfError::SegmentOutOfBounds);
         }

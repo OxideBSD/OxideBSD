@@ -1388,6 +1388,54 @@ fn directed_huge_timeouts(_fds: (u64, u64, u64)) -> Option<&'static [u8]> {
     None
 }
 
+/// A program whose one PT_LOAD segment ends exactly at the top of user space (`VM_MAXUSER`): the
+/// loader's bounds check allows it, and it used to panic the kernel stepping past the last page.
+/// Three shapes (file-backed, bss, writable bss); the program may not run (it is one zero page), but
+/// exec must answer, not die.
+fn directed_elf_at_top(_fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    const TOP: u64 = 0x7fff_ffff_f000;
+    for (i, (flags, filesz)) in [(4u32, 120u64), (4, 0), (6, 0)].into_iter().enumerate() {
+        let mut elf = [0u8; 120];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // 64-bit
+        elf[5] = 1; // little endian
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // x86-64
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&TOP.to_le_bytes()); // entry
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // phoff
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // ehsize
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // phentsize
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // phnum
+        let ph = &mut elf[64..120];
+        ph[0..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        ph[4..8].copy_from_slice(&flags.to_le_bytes());
+        ph[16..24].copy_from_slice(&TOP.to_le_bytes()); // vaddr
+        ph[24..32].copy_from_slice(&TOP.to_le_bytes()); // paddr
+        ph[32..40].copy_from_slice(&filesz.to_le_bytes());
+        ph[40..48].copy_from_slice(&PAGE.to_le_bytes()); // memsz: to the very top
+        ph[48..56].copy_from_slice(&PAGE.to_le_bytes());
+        let mut path = *b"/tmp/syscall-fuzz-top-0";
+        path[22] = b'0' + i as u8;
+        let fd = open(&path, O_RDWR | O_CREAT | O_TRUNC, 0o755).ok()?;
+        let _ = unsafe { syscall(SYS_WRITE, fd, elf.as_ptr() as u64, elf.len() as u64) };
+        close(fd);
+        match unsafe { syscall(SYS_FORK, 0, 0, 0) } {
+            Ok(0) => {
+                let _ = unsafe { syscall4(59, path.as_ptr() as u64, path.len() as u64, 0, 0) };
+                exit(0)
+            }
+            Ok(pid) => {
+                let mut status: i32 = 0;
+                let _ = unsafe { syscall(SYS_WAIT4, pid, &mut status as *mut i32 as u64, 0) };
+            }
+            Err(_) => return Some(b"fork failed"),
+        }
+    }
+    None
+}
+
 /// Files are sparse: making one longer, or writing far past its end, allocates nothing and takes no
 /// time (it used to fill every block in between in one uninterruptible system call: `ftruncate(fd,
 /// 1 << 46)` froze the machine for minutes); the hole reads as zeros, also through a mapping; a file
@@ -1750,6 +1798,7 @@ pub extern "C" fn _start() -> ! {
     ok &= directed(b"SIGKILL ends a process blocked in a console read (kernel-address buffer)", false, |f| directed_kill_console_read(true, f), fds);
     ok &= directed(b"ranges that run past the user range fail cleanly in every memory call", false, directed_straddling_ranges, fds);
     ok &= directed(b"a mapping that ends at the top of the user range can be made, walked and unmapped", false, directed_top_of_user_range, fds);
+    ok &= directed(b"a program whose segment ends at the top of user space is loaded or refused, not fatal", false, directed_elf_at_top, fds);
     ok &= directed(b"huge timeouts in every sleep, wait and timer call neither panic nor wrap", false, directed_huge_timeouts, fds);
     ok &= directed(b"files are sparse: growing is instant, holes read as zeros, cuts stay cut", false, directed_sparse_file, fds);
     ok &= directed(b"fallocate allocates, extends, keeps data, and refuses other modes", false, directed_fallocate, fds);
