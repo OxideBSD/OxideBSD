@@ -67,15 +67,13 @@ pub fn do_nanosleep(pid: Pid, req_ptr: u64, rem_ptr: u64) -> Result<u64, u64> {
     // whenever no real HPET was found this boot; the existing tick-only behavior is completely
     // unaffected in that case.
     let hpet_target_ns = timespec_to_ns(req.tv_sec, req.tv_nsec)
-        .and_then(|req_ns| crate::cpu::hpet::now_ns().map(|now_ns| now_ns + req_ns));
+        .and_then(|req_ns| crate::cpu::hpet::now_ns().map(|now_ns| now_ns.saturating_add(req_ns)));
 
     let hz = crate::cpu::pit::TIMER_HZ as u64;
-    let whole_second_ticks = req.tv_sec as u64 * hz;
-    let sub_second_ticks = (req.tv_nsec as u64 * hz).div_ceil(1_000_000_000);
-    let requested_ticks = whole_second_ticks + sub_second_ticks;
+    let requested_ticks = crate::cpu::interrupts::timespec_ticks(req.tv_sec as u64, req.tv_nsec as u64);
 
     if requested_ticks > 0 {
-        let deadline = crate::cpu::interrupts::ticks() + requested_ticks;
+        let deadline = crate::cpu::interrupts::ticks_from_now(requested_ticks);
         // Loops and re-checks the real deadline, the same self-correcting pattern
         // `crate::fs::pipe`/`crate::console::stdin::read` already use -- normally the timer IRQ
         // handler is the only thing that ever sets this process back to `Ready` (only once the
@@ -96,7 +94,7 @@ pub fn do_nanosleep(pid: Pid, req_ptr: u64, rem_ptr: u64) -> Result<u64, u64> {
         const HPET_TOPOFF_TICK_CAP: u64 = 50;
         while crate::cpu::interrupts::ticks() < deadline
             || hpet_target_ns.is_some_and(|target| {
-                crate::cpu::interrupts::ticks() < deadline + HPET_TOPOFF_TICK_CAP
+                crate::cpu::interrupts::ticks() < deadline.saturating_add(HPET_TOPOFF_TICK_CAP)
                     && crate::cpu::hpet::now_ns().is_some_and(|now_ns| now_ns < target)
             })
         {
@@ -165,10 +163,7 @@ fn timeval_to_ticks(sec: i64, usec: i64) -> Option<u64> {
     if sec < 0 || !(0..1_000_000).contains(&usec) {
         return None;
     }
-    let hz = crate::cpu::pit::TIMER_HZ as u64;
-    let whole = sec as u64 * hz;
-    let frac = (usec as u64 * hz).div_ceil(1_000_000);
-    Some(whole + frac)
+    Some(crate::cpu::interrupts::timeval_ticks(sec as u64, usec as u64))
 }
 
 /// Inverse of `timeval_to_ticks` — floored, since this reports *remaining* time (rounding up here
@@ -236,7 +231,7 @@ pub fn do_setitimer(pid: Pid, which: u64, new_ptr: u64, old_ptr: u64) -> Result<
         proc.real_timer_deadline = None;
         proc.real_timer_interval_ticks = 0;
     } else {
-        proc.real_timer_deadline = Some(crate::cpu::interrupts::ticks() + value_ticks);
+        proc.real_timer_deadline = Some(crate::cpu::interrupts::ticks_from_now(value_ticks));
         proc.real_timer_interval_ticks = interval_ticks;
     }
     Ok(0)
@@ -367,10 +362,7 @@ fn timespec_to_ticks(sec: i64, nsec: i64) -> Option<u64> {
     if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
         return None;
     }
-    let hz = crate::cpu::pit::TIMER_HZ as u64;
-    let whole = sec as u64 * hz;
-    let frac = (nsec as u64 * hz).div_ceil(1_000_000_000);
-    Some(whole + frac)
+    Some(crate::cpu::interrupts::timespec_ticks(sec as u64, nsec as u64))
 }
 
 /// Inverse of `timespec_to_ticks` -- floored, same "never claim more time is left than actually
@@ -390,7 +382,7 @@ fn timespec_to_ns(sec: i64, nsec: i64) -> Option<u64> {
     if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
         return None;
     }
-    Some(sec as u64 * 1_000_000_000 + nsec as u64)
+    Some((sec as u64).saturating_mul(1_000_000_000).saturating_add(nsec as u64))
 }
 
 /// Inverse of `timespec_to_ns` -- exact, no tick rounding, unlike `ticks_to_timespec` above. Backs
@@ -430,18 +422,20 @@ fn ns_to_timespec(ns: u64) -> (i64, i64) {
 /// report at arm time.
 pub(crate) fn abstime_to_ticks(clockid: u64, sec: i64, nsec: i64) -> u64 {
     let hz = crate::cpu::pit::TIMER_HZ as u64;
-    let frac_ticks = (nsec as u64 * hz).div_ceil(1_000_000_000);
     let now_ticks = crate::cpu::interrupts::ticks();
     if clockid == CLOCK_MONOTONIC || is_cputime_clock(clockid) {
-        sec.max(0) as u64 * hz + frac_ticks
+        crate::cpu::interrupts::timespec_ticks(sec.max(0) as u64, nsec as u64)
     } else {
+        // `sec` is the caller's: any i64, so saturating arithmetic all through.
         let (now_wall_sec, now_wall_nsec) = crate::cpu::rtc::unix_epoch_now_precise();
-        let delta_ticks =
-            (sec - now_wall_sec) * hz as i64 + (nsec - now_wall_nsec) * hz as i64 / 1_000_000_000;
+        let delta_ticks = sec
+            .saturating_sub(now_wall_sec)
+            .saturating_mul(hz as i64)
+            .saturating_add(nsec.saturating_sub(now_wall_nsec).saturating_mul(hz as i64) / 1_000_000_000);
         if delta_ticks <= 0 {
             now_ticks
         } else {
-            now_ticks + delta_ticks as u64
+            now_ticks.saturating_add(delta_ticks as u64)
         }
     }
 }
@@ -629,14 +623,14 @@ pub fn do_timer_settime(
         slot.deadline_ns = None;
         slot.interval_ns = 0;
     } else {
-        slot.deadline = Some(now + value_ticks);
+        slot.deadline = Some(now.saturating_add(value_ticks));
         slot.interval_ticks = interval_ticks;
         slot.interval_requested = (new.it_interval_sec, new.it_interval_nsec);
         slot.realtime_target = None;
         slot.deadline_ns = if is_cputime_clock(clockid) {
             None
         } else {
-            crate::cpu::hpet::now_ns().map(|now_ns| now_ns + value_ns)
+            crate::cpu::hpet::now_ns().map(|now_ns| now_ns.saturating_add(value_ns))
         };
         slot.interval_ns = interval_ns_val;
     }
@@ -793,9 +787,10 @@ pub fn do_clock_nanosleep(
     let mut deadline = if absolute {
         abstime_to_ticks(clockid, req.tv_sec, req.tv_nsec)
     } else {
-        let whole = req.tv_sec as u64 * hz;
-        let frac = (req.tv_nsec as u64 * hz).div_ceil(1_000_000_000);
-        crate::cpu::interrupts::ticks() + whole + frac
+        crate::cpu::interrupts::ticks_from_now(crate::cpu::interrupts::timespec_ticks(
+            req.tv_sec as u64,
+            req.tv_nsec as u64,
+        ))
     };
 
     while crate::cpu::interrupts::ticks() < deadline {

@@ -1437,6 +1437,9 @@ pub(crate) fn sys_clock_getres(clockid: u64, res_ptr: u64) -> Result<u64, u64> {
     Ok(0)
 }
 
+/// The largest `|tv_sec|` `clock_settime` accepts (2^40 seconds, about 34,800 years).
+const MAX_SET_SECONDS: u64 = 1 << 40;
+
 /// `SYS_CLOCK_SETTIME` -- real Linux's own unclaimed `227` (same "already carried unremapped in
 /// `bits/syscall.h.in`, only a kernel-side handler was missing" story as `sys_clock_getres` above).
 ///
@@ -1455,7 +1458,18 @@ pub(crate) fn sys_clock_getres(clockid: u64, res_ptr: u64) -> Result<u64, u64> {
 /// `clockid` (checked first) -- closes `clock_settime/19-1.c`.
 pub(crate) fn sys_clock_settime(clockid: u64, ts_ptr: u64) -> Result<u64, u64> {
     let ts: RawTimespec = copyin_val(UserPtr::new(ts_ptr))?;
+    // Setting any clock takes privilege (POSIX: "appropriate privileges"): CLOCK_REALTIME moves
+    // every process's idea of the time (file times, timers, certificates), and a CPU-time clock
+    // rewrites what a process has been charged.
+    if !crate::process::identity::current_cred().privileged() {
+        return Err(EPERM);
+    }
     if !(0..1_000_000_000).contains(&ts.tv_nsec) {
+        return Err(EINVAL);
+    }
+    // A time past about the year 36000 (or before 1970 by as much) is not one this clock can hold:
+    // the tick arithmetic behind it would overflow.
+    if ts.tv_sec.unsigned_abs() > MAX_SET_SECONDS {
         return Err(EINVAL);
     }
     match clockid {
@@ -1483,7 +1497,7 @@ fn set_cpu_ticks(pid: crate::process::Pid, sec: i64, nsec: i64) -> Result<u64, u
         return Err(EINVAL);
     }
     let hz = crate::cpu::pit::TIMER_HZ as u64;
-    let ticks = sec as u64 * hz + (nsec as u64 * hz) / 1_000_000_000;
+    let ticks = (sec as u64).saturating_mul(hz).saturating_add((nsec as u64).saturating_mul(hz) / 1_000_000_000);
     let mut table = crate::process::table().lock();
     let proc = table.get_mut(&pid).ok_or(EINVAL)?;
     proc.cpu_ticks = ticks;

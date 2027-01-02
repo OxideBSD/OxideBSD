@@ -393,7 +393,7 @@ fn install(so: u64, domain: i64, ty: i64, protocol: i64, proto: &'static dyn Pro
 
 /// A deadline on the TSC for a timeout of `ms` (0 = none).
 fn deadline_for(ms: u64) -> Option<u64> {
-    (ms > 0).then(|| crate::cpu::tsc::now() + crate::cpu::tsc::ms_to_cycles(ms))
+    (ms > 0).then(|| crate::cpu::tsc::now().saturating_add(crate::cpu::tsc::ms_to_cycles(ms)))
 }
 
 /// Waits for the socket's state to change. `EAGAIN` once `deadline` passes; for a signal,
@@ -873,7 +873,7 @@ fn opt_timeval_ms(val: &[u8]) -> Result<u64, i64> {
     if sec < 0 || !(0..1_000_000).contains(&usec) {
         return Err(EINVAL as i64);
     }
-    Ok(sec as u64 * 1000 + (usec as u64).div_ceil(1000))
+    Ok((sec as u64).saturating_mul(1000).saturating_add((usec as u64).div_ceil(1000)))
 }
 
 fn timeval_bytes(ms: u64) -> Vec<u8> {

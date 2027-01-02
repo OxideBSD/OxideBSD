@@ -1480,10 +1480,7 @@ fn resolve_relative_deadline(ts_ptr: u64) -> Result<u64, u64> {
     if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
         return Err(EINVAL);
     }
-    let hz = crate::cpu::pit::TIMER_HZ as u64;
-    let whole_second_ticks = sec as u64 * hz;
-    let sub_second_ticks = (nsec as u64 * hz).div_ceil(1_000_000_000);
-    Ok(crate::cpu::interrupts::ticks() + whole_second_ticks + sub_second_ticks)
+    Ok(crate::cpu::interrupts::ticks_from_now(crate::cpu::interrupts::timespec_ticks(sec as u64, nsec as u64)))
 }
 
 /// `SYS_SIGTIMEDWAIT = 495` -- backs real `sigtimedwait(2)`/`sigwaitinfo(2)`/`sigwait(3)`, all

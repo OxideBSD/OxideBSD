@@ -764,10 +764,10 @@ pub fn do_futex(pid: Pid, addr: u64, op: u64, val: u64, to: u64) -> Result<u64, 
             if ts.tv_sec < 0 || !(0..1_000_000_000).contains(&ts.tv_nsec) {
                 return Err(EINVAL);
             }
-            let hz = crate::cpu::pit::TIMER_HZ as u64;
-            let whole_second_ticks = ts.tv_sec as u64 * hz;
-            let sub_second_ticks = (ts.tv_nsec as u64 * hz).div_ceil(1_000_000_000);
-            crate::cpu::interrupts::ticks() + whole_second_ticks + sub_second_ticks
+            crate::cpu::interrupts::ticks_from_now(crate::cpu::interrupts::timespec_ticks(
+                ts.tv_sec as u64,
+                ts.tv_nsec as u64,
+            ))
         };
         if crate::cpu::interrupts::ticks() >= deadline {
             return Err(ETIMEDOUT);

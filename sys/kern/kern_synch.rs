@@ -67,7 +67,7 @@ static SLEEP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub fn tsleep(chan: usize, timeout: Option<u64>) -> Slept {
     let pid = crate::process::scheduler::current_pid();
     assert!(pid != 0, "tsleep with no current thread");
-    let deadline = timeout.map_or(u64::MAX, |t| crate::cpu::interrupts::ticks() + t.max(1));
+    let deadline = timeout.map_or(u64::MAX, |t| crate::cpu::interrupts::ticks_from_now(t.max(1)));
     let seq = SLEEP_SEQ.fetch_add(1, Ordering::Relaxed);
     x86_64::instructions::interrupts::without_interrupts(|| {
         if let Some(p) = crate::process::table().lock().get_mut(&pid) {
@@ -80,7 +80,7 @@ pub fn tsleep(chan: usize, timeout: Option<u64>) -> Slept {
 
 /// Sleeps for `ticks` timer ticks, on a channel no one wakes.
 pub fn pause(ticks: u64) {
-    let deadline = crate::cpu::interrupts::ticks() + ticks.max(1);
+    let deadline = crate::cpu::interrupts::ticks_from_now(ticks.max(1));
     while crate::cpu::interrupts::ticks() < deadline {
         let left = deadline - crate::cpu::interrupts::ticks();
         tsleep(&SLEEP_SEQ as *const AtomicU64 as usize, Some(left));

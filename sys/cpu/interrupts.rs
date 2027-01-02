@@ -41,6 +41,26 @@ pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
+/// `sec` seconds and `nsec` nanoseconds as timer ticks, rounded up. Every timeout a program gives
+/// the kernel goes through this (or `timeval_ticks`): `tv_sec` is any `i64`, and plain arithmetic on
+/// it panics with overflow checks on and wraps to a wrong deadline without them. It saturates;
+/// `u64::MAX` ticks is "never".
+pub fn timespec_ticks(sec: u64, nsec: u64) -> u64 {
+    let hz = crate::cpu::pit::TIMER_HZ as u64;
+    sec.saturating_mul(hz).saturating_add(nsec.saturating_mul(hz).div_ceil(1_000_000_000))
+}
+
+/// `timespec_ticks` for a `timeval` (microseconds).
+pub fn timeval_ticks(sec: u64, usec: u64) -> u64 {
+    let hz = crate::cpu::pit::TIMER_HZ as u64;
+    sec.saturating_mul(hz).saturating_add(usec.saturating_mul(hz).div_ceil(1_000_000))
+}
+
+/// The tick `delta` ticks from now; saturates like `timespec_ticks`.
+pub fn ticks_from_now(delta: u64) -> u64 {
+    ticks().saturating_add(delta)
+}
+
 /// Handlers sharing one line: PCI INTx lines are shared (a virtio disk and the rtl8139 routinely
 /// land on the same one), so every handler on a line runs for each interrupt and must check its
 /// own device's status before acting.
@@ -615,7 +635,7 @@ fn timer_interrupt_handler(frame: &mut TrapFrame) {
             {
                 proc.pending_signals |= 1 << (crate::process::SIGALRM - 1);
                 proc.real_timer_deadline = if proc.real_timer_interval_ticks > 0 {
-                    Some(now + proc.real_timer_interval_ticks)
+                    Some(now.saturating_add(proc.real_timer_interval_ticks))
                 } else {
                     None
                 };
@@ -684,7 +704,8 @@ fn timer_interrupt_handler(frame: &mut TrapFrame) {
                                 (now_ns - deadline_ns).checked_div(slot.interval_ns)
                             {
                                 let elapsed = periods + 1;
-                                slot.deadline_ns = Some(deadline_ns + elapsed * slot.interval_ns);
+                                slot.deadline_ns =
+                                    Some(deadline_ns.saturating_add(elapsed.saturating_mul(slot.interval_ns)));
                                 ns_overrun_extra = (elapsed - 1) as u32;
                             } else {
                                 slot.deadline_ns = None;
@@ -741,7 +762,7 @@ fn timer_interrupt_handler(frame: &mut TrapFrame) {
                     // realtime_target`'s own doc comment already flags.
                     slot.realtime_target = None;
                     slot.deadline = if slot.interval_ticks > 0 {
-                        Some(timer_now + slot.interval_ticks)
+                        Some(timer_now.saturating_add(slot.interval_ticks))
                     } else {
                         None
                     };

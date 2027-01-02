@@ -242,8 +242,8 @@ pub fn unix_epoch_now_precise() -> (i64, i64) {
 pub fn set_unix_epoch(sec: i64, nsec: i64) {
     let hz = crate::cpu::pit::TIMER_HZ as i64;
     let now_ticks = crate::cpu::interrupts::ticks() as i64;
-    let target_total_ticks = sec * hz + (nsec * hz) / 1_000_000_000;
-    *REALTIME_BASE_TICKS.lock() = Some(target_total_ticks - now_ticks);
+    let target_total_ticks = sec.saturating_mul(hz).saturating_add(nsec.saturating_mul(hz) / 1_000_000_000);
+    *REALTIME_BASE_TICKS.lock() = Some(target_total_ticks.saturating_sub(now_ticks));
 }
 
 #[cfg(test)]

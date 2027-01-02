@@ -205,7 +205,7 @@ pub(crate) fn deadline_tick_for(timeout_ms: i64) -> u64 {
         return u64::MAX;
     }
     let hz = crate::cpu::pit::TIMER_HZ as u64;
-    crate::cpu::interrupts::ticks() + (timeout_ms as u64 * hz).div_ceil(1000) + 1
+    crate::cpu::interrupts::ticks_from_now((timeout_ms as u64).saturating_mul(hz).div_ceil(1000).saturating_add(1))
 }
 
 /// `SYS_POLL = 148` (see `bits/syscall.h.in`'s own comment on why `__NR_poll`'s real, unremapped
@@ -254,7 +254,7 @@ fn poll_entries(entries: &mut [PollFd], timeout_ms: u64) -> i64 {
     // always-positive u64.
     let timeout_ms = timeout_ms as i32 as i64;
     let deadline = (timeout_ms >= 0)
-        .then(|| crate::cpu::tsc::now() + crate::cpu::tsc::ms_to_cycles(timeout_ms as u64));
+        .then(|| crate::cpu::tsc::now().saturating_add(crate::cpu::tsc::ms_to_cycles(timeout_ms as u64)));
     let deadline_tick = deadline_tick_for(timeout_ms);
 
     loop {
@@ -429,9 +429,13 @@ pub extern "C" fn oxidebsd_sys_select(req_ptr: u64, _a1: u64, _a2: u64, _a3: u64
     };
     let set = |words: &[u64; FD_SET_WORDS], fd: usize| words[fd / 64] & (1u64 << (fd % 64)) != 0;
 
-    let timeout_ms = (req.tv_sec >= 0).then(|| req.tv_sec * 1000 + req.tv_usec / 1000);
+    // `tv_usec` is a sub-second count (a raw system call can pass anything); `tv_sec` any `i64`.
+    if req.tv_sec >= 0 && !(0..1_000_000).contains(&req.tv_usec) {
+        return -(EINVAL as i64);
+    }
+    let timeout_ms = (req.tv_sec >= 0).then(|| req.tv_sec.saturating_mul(1000).saturating_add(req.tv_usec / 1000));
     let deadline = timeout_ms
-        .map(|ms| crate::cpu::tsc::now() + crate::cpu::tsc::ms_to_cycles(ms as u64));
+        .map(|ms| crate::cpu::tsc::now().saturating_add(crate::cpu::tsc::ms_to_cycles(ms as u64)));
     let deadline_tick = deadline_tick_for(timeout_ms.unwrap_or(-1));
 
     loop {
