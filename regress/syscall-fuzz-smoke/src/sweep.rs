@@ -155,6 +155,15 @@ fn nonblocking(fd: u64) {
     let _ = unsafe { syscall(SYS_FCNTL, fd, 4, 0o4000) };
 }
 
+/// Children share the parent's open file descriptions, so a hostile `fcntl(F_SETFL)` in one round can
+/// leave a descriptor blocking for the next: every child sets the pool's pipes, socket and terminal
+/// non-blocking again before it starts (a `read` that then blocks is the sweep's own doing).
+fn renew_nonblocking(pool: &Pool) {
+    for &i in &[4usize, 5, 6, 8, 9] {
+        nonblocking(pool.fds[i]);
+    }
+}
+
 /// Builds the pool in the parent, so every child inherits the same mappings and descriptors.
 fn build_pool(fds: (u64, u64, u64)) -> Pool {
     let base = SCRATCH_BASE + 0x70_0000;
@@ -432,6 +441,7 @@ fn child(round: u64, pool: Pool, hb: u64, fd_file: u64) -> ! {
     OUT_FD.store(OUT, core::sync::atomic::Ordering::Relaxed);
     let _ = unsafe { syscall(SYS_DUP2, pool.slave, 1, 0) };
     let _ = unsafe { syscall(SYS_DUP2, pool.slave, 2, 0) };
+    renew_nonblocking(&pool);
     let mut sw = Sweep { rng: Rng((SWEEP_SEED_BASE + round) | 1), pool, round, hb };
     let mut calls: u64 = 0;
     let mut free_before = mem_free_kib();
@@ -494,6 +504,7 @@ fn blocking_child(nr: u64, attempt: u64, pool: Pool, hb: u64, fd_file: u64) -> !
     OUT_FD.store(OUT, core::sync::atomic::Ordering::Relaxed);
     let _ = unsafe { syscall(SYS_DUP2, pool.slave, 1, 0) };
     let _ = unsafe { syscall(SYS_DUP2, pool.slave, 2, 0) };
+    renew_nonblocking(&pool);
     let mut sw = Sweep { rng: Rng((BLOCK_SEED_BASE + nr * 1000 + attempt) | 1), pool, round: nr, hb };
     for i in 0..BLOCK_CALLS {
         sw.hostile_fill();

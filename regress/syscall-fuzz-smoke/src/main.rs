@@ -344,7 +344,18 @@ impl Fuzz {
     }
 
     fn unknown(&mut self, p: usize, n: usize) {
-        self.set_range(p, n, |pg| pg.st = St::Unknown);
+        for i in p..(p + n).min(self.pgs.len()) {
+            self.forget(i);
+        }
+    }
+
+    /// Page `i` may hold anything now. A shared file page is the file's page: what the model knows
+    /// of the file at that page goes too, or another mapping of it is checked against a stale record.
+    fn forget(&mut self, i: usize) {
+        if self.pgs[i].kind == Kind::FileShared && self.pgs[i].st != St::Unmapped {
+            self.file[self.pgs[i].file_page] = -1;
+        }
+        self.pgs[i].st = St::Unknown;
     }
 
     /// A pick among the protections, W|X (a request that must fail) one time in six.
@@ -385,6 +396,7 @@ impl Fuzz {
         let flags = MAP_FIXED | if shared { MAP_SHARED } else { MAP_PRIVATE };
         let off = first as u64 * PAGE;
         self.say(b"mmap file fixed", pg_addr(p), n as u64 * PAGE, prot | flags << 8);
+        self.say(b"  (the file page it starts at)", first as u64, 0, 0);
         let packed = (self.fd_file & 0xffff_ffff) | (off << 32);
         let r = self.traced(unsafe { syscall4(SYS_MMAP, pg_addr(p), n as u64 * PAGE, prot | flags << 8, packed) });
         match r {
@@ -427,7 +439,7 @@ impl Fuzz {
             if addr < WIN + PAGES as u64 * PAGE && addr + pages * PAGE > WIN {
                 for i in 0..PAGES {
                     if pg_addr(i) + PAGE > addr && pg_addr(i) < addr + pages * PAGE {
-                        self.pgs[i].st = St::Unknown;
+                        self.forget(i);
                     }
                 }
             }
@@ -659,7 +671,7 @@ impl Fuzz {
                     if got > (i - p) as u64 * PAGE && Self::writable(&self.pgs[i]) {
                         self.record(i, 0);
                     } else if got > (i - p) as u64 * PAGE {
-                        self.pgs[i].st = St::Unknown;
+                        self.forget(i);
                     }
                 }
             }
@@ -712,10 +724,17 @@ impl Fuzz {
                     if got > k as u64 * PAGE {
                         let want = self.file[first as usize + k];
                         let pgi = p + k;
-                        if Self::writable(&self.pgs[pgi]) && want >= 0 {
+                        // Known gap (CLEANUP.md §4): `pread` doesn't see a store through a shared
+                        // mapping that is still mapped (no unified buffer cache), only after the
+                        // mapping goes or is `msync`ed. What it returned is not predictable then.
+                        let live = self
+                            .pgs
+                            .iter()
+                            .any(|g| g.kind == Kind::FileShared && g.st != St::Unmapped && g.file_page == first as usize + k);
+                        if Self::writable(&self.pgs[pgi]) && want >= 0 && !live {
                             self.record(pgi, want as u8);
                         } else {
-                            self.pgs[pgi].st = St::Unknown;
+                            self.forget(pgi);
                         }
                     }
                 }
@@ -970,6 +989,66 @@ fn file_byte(fd: u64, page: u64) -> u8 {
     let mut b = [0u8; 1];
     let _ = unsafe { syscall4(SYS_PREAD, fd, b.as_mut_ptr() as u64, 1, page * PAGE) };
     b[0]
+}
+
+/// A store through a `MAP_SHARED` mapping of a file page is what `read`/`pread` returns next, with
+/// the mapping still there, after a `pwrite` of the same page, and after the mapping is replaced or
+/// made inaccessible (found by the memory fuzzer on a fresh seed: a `pread` returned what a
+/// `pwrite` had left, not the later store through the mapping).
+fn directed_shared_coherence(how: u64, fds: (u64, u64, u64)) -> Option<&'static [u8]> {
+    fill_scratch(fds.0);
+    static PATTERN: [u8; PAGE as usize] = [0x77; PAGE as usize];
+    let base = SCRATCH_BASE + 0x58_0000;
+    let packed = (fds.0 & 0xffff_ffff) | (3 * PAGE) << 32;
+    let wire = (PROT_READ | PROT_WRITE) | (MAP_FIXED | MAP_SHARED) << 8;
+    if unsafe { syscall4(SYS_MMAP, base, PAGE, wire, packed) } != Ok(base) {
+        return Some(b"could not map the file page");
+    }
+    let pwrite_pattern = || unsafe {
+        let _ = syscall4(SYS_PWRITE, fds.0, PATTERN.as_ptr() as u64, PAGE, 3 * PAGE);
+    };
+    if how == 1 || how == 4 {
+        pwrite_pattern();
+    }
+    if how == 5 || how == 6 || how == 7 {
+        // Touch the mapping first, so it holds the page; then the file is written under it.
+        let _ = unsafe { read_volatile(base as *const u8) };
+        pwrite_pattern();
+    }
+    unsafe { write_volatile(base as *mut u8, 0xD7) };
+    match how {
+        2 => {
+            let anon = (PROT_READ | PROT_WRITE) | (MAP_FIXED | MAP_ANON | MAP_SHARED) << 8;
+            let _ = unsafe { syscall4(SYS_MMAP, base, PAGE, anon, 0xffff_ffff) };
+        }
+        3 => {
+            let _ = unsafe { syscall(SYS_MPROTECT, base, PAGE, 0) };
+        }
+        4 | 6 => {
+            let _ = unsafe { syscall(SYS_MUNMAP, base, PAGE, 0) };
+        }
+        7 => {
+            let _ = unsafe { syscall(SYS_MSYNC, base, PAGE, 4) };
+        }
+        _ => {}
+    }
+    let got = file_byte(fds.0, 3);
+    if how != 2 && how != 3 && how != 4 && how != 6 {
+        let _ = unsafe { syscall(SYS_MUNMAP, base, PAGE, 0) };
+    }
+    if got == 0xD7 {
+        return None;
+    }
+    Some(match how {
+        0 => b"pread missed a store through a shared mapping that is still mapped",
+        1 => b"pread missed a store through a shared mapping made after a pwrite",
+        2 => b"a shared file mapping replaced by MAP_FIXED lost its store",
+        3 => b"a shared file mapping made PROT_NONE hid its store from pread",
+        4 => b"pread missed a store through a shared mapping after a pwrite and munmap",
+        6 => b"a store through a shared mapping that was touched before a pwrite never reached the file (munmap)",
+        7 => b"a store through a shared mapping that was touched before a pwrite never reached the file (msync)",
+        _ => b"pread missed a store after a pwrite under a touched shared mapping",
+    })
 }
 
 /// After writes through a shared mapping of file pages 2-5, file pages 2 and 5 hold them and every
@@ -1797,6 +1876,14 @@ pub extern "C" fn _start() -> ! {
     ok &= directed(b"SIGKILL ends a process blocked in a console read (valid buffer)", false, |f| directed_kill_console_read(false, f), fds);
     ok &= directed(b"SIGKILL ends a process blocked in a console read (kernel-address buffer)", false, |f| directed_kill_console_read(true, f), fds);
     ok &= directed(b"ranges that run past the user range fail cleanly in every memory call", false, directed_straddling_ranges, fds);
+    ok &= directed(b"a store through a live shared file mapping is what pread returns (case 0; known gap, no unified buffer cache)", true, |f| directed_shared_coherence(0, f), fds);
+    ok &= directed(b"a store through a live shared file mapping is what pread returns (case 1; known gap, no unified buffer cache)", true, |f| directed_shared_coherence(1, f), fds);
+    ok &= directed(b"a store through a shared file mapping survives its replacement or unmapping (case 2)", false, |f| directed_shared_coherence(2, f), fds);
+    ok &= directed(b"a store through a live shared file mapping is what pread returns (case 3; known gap, no unified buffer cache)", true, |f| directed_shared_coherence(3, f), fds);
+    ok &= directed(b"a store through a shared file mapping survives its replacement or unmapping (case 4)", false, |f| directed_shared_coherence(4, f), fds);
+    ok &= directed(b"a store through a live shared file mapping is what pread returns (case 5; known gap, no unified buffer cache)", true, |f| directed_shared_coherence(5, f), fds);
+    ok &= directed(b"a store through a shared file mapping made after a pwrite under it reaches the file at munmap", false, |f| directed_shared_coherence(6, f), fds);
+    ok &= directed(b"the same at msync", false, |f| directed_shared_coherence(7, f), fds);
     ok &= directed(b"a mapping that ends at the top of the user range can be made, walked and unmapped", false, directed_top_of_user_range, fds);
     ok &= directed(b"a program whose segment ends at the top of user space is loaded or refused, not fatal", false, directed_elf_at_top, fds);
     ok &= directed(b"huge timeouts in every sleep, wait and timer call neither panic nor wrap", false, directed_huge_timeouts, fds);
