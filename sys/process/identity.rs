@@ -23,26 +23,42 @@ pub fn do_getppid() -> u64 {
         .unwrap_or(0)
 }
 
-/// `SYS_SETPGID`'s real logic — matches real `setpgid(pid_t pid, pid_t pgid)`'s exact wire format
-/// and `pid == 0`/`pgid == 0` "use the caller"/"use `pid` itself" conventions. **A real, documented
-/// simplification, not full POSIX semantics**: this kernel has no uid/permission model at all yet
-/// (see CLAUDE.md's BusyBox gap analysis — "uid/permissions stub" is its own, separate,
-/// unimplemented gap), so unlike real `setpgid`, any live pid can retarget any other live pid's
-/// group — there's no restriction to "only the caller itself, or a child that hasn't `execve`'d
-/// yet" the way real `setpgid` enforces, and no session-membership check on `pgid` either (a real
-/// `Process::sid` field exists now — see `do_setsid` — but nothing here cross-checks `pgid`
-/// against it). Good enough for the case that actually matters here: a
-/// shell with job control calling `setpgid` on its own freshly forked children right after `fork`,
-/// the same "value now, correctness later" tradeoff `do_kill`'s own cross-process case already
-/// documents.
+/// `SYS_SETPGID`'s real logic -- real `setpgid(pid_t pid, pid_t pgid)`'s exact wire format and the
+/// `pid == 0`/`pgid == 0` "use the caller"/"use `pid` itself" conventions, and POSIX's rules: the
+/// target is the caller or one of its children (`ESRCH` for any other process: it isn't the caller's
+/// to move), in the caller's session and not a session leader (`EPERM`), and `pgid` is the target's
+/// own pid (a new group) or a group that already exists in that session (`EPERM`). Every thread of
+/// the target's group moves. (POSIX's `EACCES` for a child that has already called `exec` isn't
+/// enforced: the process doesn't record it.)
 pub fn do_setpgid(caller_pid: Pid, pid: i64, pgid: i64) -> Result<u64, u64> {
     if pid < 0 || pgid < 0 {
         return Err(EINVAL);
     }
-    let target = if pid == 0 { caller_pid } else { pid as u64 };
     let mut table = PROCESS_TABLE.lock();
-    let proc = table.get_mut(&target).ok_or(ESRCH)?;
-    proc.pgid = if pgid == 0 { target } else { pgid as u64 };
+    let (caller_tgid, caller_sid) = {
+        let c = table.get(&caller_pid).ok_or(ESRCH)?;
+        (c.tgid, c.sid)
+    };
+    let target = if pid == 0 { caller_tgid } else { pid as u64 };
+    let (target_tgid, target_sid, target_parent) = {
+        let t = table.get(&target).ok_or(ESRCH)?;
+        (t.tgid, t.sid, t.parent)
+    };
+    let is_self = target_tgid == caller_tgid;
+    let is_child = target_parent == Some(caller_tgid) || target_parent == Some(caller_pid);
+    if !is_self && !is_child {
+        return Err(ESRCH);
+    }
+    if target_sid != caller_sid || target_sid == target_tgid {
+        return Err(EPERM);
+    }
+    let new_pgid = if pgid == 0 { target_tgid } else { pgid as u64 };
+    if new_pgid != target_tgid && !table.values().any(|p| p.pgid == new_pgid && p.sid == caller_sid) {
+        return Err(EPERM);
+    }
+    for p in table.values_mut().filter(|p| p.tgid == target_tgid) {
+        p.pgid = new_pgid;
+    }
     Ok(0)
 }
 
